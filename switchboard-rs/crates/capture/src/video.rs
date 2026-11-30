@@ -3,6 +3,7 @@
 //! H.264 MFT -> AVCC packets in the replay ring. Raw frames never reach
 //! system memory.
 
+use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -126,6 +127,7 @@ pub(crate) fn run(setup: VideoSetup, ready: mpsc::Sender<Result<String>>) {
         if setup.codec != VideoCodec::H264
             && setup.stats.encoded.load(Ordering::Relaxed) == 0
             && setup.capture.frames.load(Ordering::Relaxed) > 0
+            && unsafe { setup.gpu.device.GetDeviceRemovedReason() }.is_ok()
         {
             remember_broken(&setup.gpu, setup.codec);
         }
@@ -729,15 +731,11 @@ impl Stall {
 /// Sample attribute holding the NV12 slot index.
 const SLOT_KEY: GUID = GUID::from_u128(0x5b1d_70c2_4a8e_4f3e_9d61_2f0a_8c3b_51e7);
 
-struct SendSample(IMFSample);
-// Media Foundation samples are free-threaded.
+pub(crate) struct SendSample(pub(crate) IMFSample);
 unsafe impl Send for SendSample {}
 
-/// NV12 targets the encoder has released. A slot leaves this list when a
-/// frame is converted into it and comes back only when the encoder drops
-/// its last reference to the slot's tracked sample.
 struct Pool {
-    free: Mutex<Vec<(usize, SendSample)>>,
+    free: Mutex<VecDeque<(usize, SendSample)>>,
     freed: Event,
     closed: AtomicBool,
 }
@@ -757,13 +755,14 @@ impl IMFAsyncCallback_Impl for Returned_Impl {
             return Ok(());
         }
         let slot = unsafe { sample.GetUINT32(&SLOT_KEY)? } as usize;
-        self.0.free.lock().unwrap().push((slot, SendSample(sample)));
+        self.0.free.lock().unwrap().push_back((slot, SendSample(sample)));
         self.0.freed.set();
         Ok(())
     }
 }
 
 struct Converter {
+    ctx: ID3D11DeviceContext,
     vdev: ID3D11VideoDevice,
     vctx: ID3D11VideoContext1,
     out_w: u32,
@@ -784,10 +783,10 @@ impl Converter {
     fn new(gpu: &Gpu, out_w: u32, out_h: u32, fps: u32) -> Result<Converter> {
         let vdev: ID3D11VideoDevice = gpu.device.cast().context("no D3D11 video device")?;
         let vctx: ID3D11VideoContext1 = gpu.context.cast().context("no D3D11 video context")?;
-        let pool = Arc::new(Pool { free: Mutex::new(Vec::with_capacity(NV12_POOL)), freed: Event::auto()?, closed: AtomicBool::new(false) });
+        let pool = Arc::new(Pool { free: Mutex::new(VecDeque::with_capacity(NV12_POOL)), freed: Event::auto()?, closed: AtomicBool::new(false) });
         let mut targets = Vec::with_capacity(NV12_POOL);
         for i in 0..NV12_POOL {
-            let desc = D3D11_TEXTURE2D_DESC {
+            let mut desc = D3D11_TEXTURE2D_DESC {
                 Width: out_w,
                 Height: out_h,
                 MipLevels: 1,
@@ -795,12 +794,15 @@ impl Converter {
                 Format: DXGI_FORMAT_NV12,
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
                 CPUAccessFlags: 0,
                 MiscFlags: 0,
             };
             let mut tex = None;
-            unsafe { gpu.device.CreateTexture2D(&desc, None, Some(&mut tex))? };
+            if unsafe { gpu.device.CreateTexture2D(&desc, None, Some(&mut tex)) }.is_err() {
+                desc.BindFlags = D3D11_BIND_RENDER_TARGET.0 as u32;
+                unsafe { gpu.device.CreateTexture2D(&desc, None, Some(&mut tex))? };
+            }
             let tex = tex.unwrap();
             let sample = unsafe {
                 let sample: IMFSample = MFCreateTrackedSample()?.cast()?;
@@ -812,11 +814,12 @@ impl Converter {
                 sample.SetUINT32(&SLOT_KEY, i as u32)?;
                 sample
             };
-            pool.free.lock().unwrap().push((i, SendSample(sample)));
+            pool.free.lock().unwrap().push_back((i, SendSample(sample)));
             targets.push((tex, None));
         }
         let returned: IMFAsyncCallback = Returned(pool.clone()).into();
         Ok(Converter {
+            ctx: gpu.context.clone(),
             vdev,
             vctx,
             out_w,
@@ -885,13 +888,13 @@ impl Converter {
     }
 
     fn convert(&mut self, tex: &ID3D11Texture2D, w: u32, h: u32, generation: u64) -> Result<Option<IMFSample>> {
-        let Some((slot, SendSample(sample))) = self.pool.free.lock().unwrap().pop() else {
+        let Some((slot, SendSample(sample))) = self.pool.free.lock().unwrap().pop_front() else {
             return Ok(None);
         };
         match self.blt(slot, tex, w, h, generation) {
             Ok(()) => Ok(Some(sample)),
             Err(e) => {
-                self.pool.free.lock().unwrap().push((slot, SendSample(sample)));
+                self.pool.free.lock().unwrap().push_front((slot, SendSample(sample)));
                 Err(e)
             }
         }
@@ -931,7 +934,9 @@ impl Converter {
         let result = unsafe { self.vctx.VideoProcessorBlt(&vp, self.targets[slot].1.as_ref().unwrap(), 0, &streams) };
         let [stream] = streams;
         drop(ManuallyDrop::into_inner(stream.pInputSurface));
-        result.context("VideoProcessorBlt")
+        result.context("VideoProcessorBlt")?;
+        unsafe { self.ctx.Flush() };
+        Ok(())
     }
 }
 
@@ -1510,7 +1515,7 @@ mod tests {
     #[test]
     fn tracked_slots_return_only_after_the_encoder_releases_them() {
         mf::init_thread();
-        let pool = Arc::new(Pool { free: Mutex::new(Vec::new()), freed: Event::auto().unwrap(), closed: AtomicBool::new(false) });
+        let pool = Arc::new(Pool { free: Mutex::new(VecDeque::new()), freed: Event::auto().unwrap(), closed: AtomicBool::new(false) });
         let returned: IMFAsyncCallback = Returned(pool.clone()).into();
         let wait_free = |n: usize| {
             let t = std::time::Instant::now();
@@ -1522,21 +1527,18 @@ mod tests {
         let sample: IMFSample = unsafe { MFCreateTrackedSample() }.unwrap().cast().unwrap();
         unsafe { sample.SetUINT32(&SLOT_KEY, 3).unwrap() };
         unsafe { sample.cast::<IMFTrackedSample>().unwrap().SetAllocator(&returned, None).unwrap() };
-        // The "encoder" keeps a reference after we let go of ours.
         let held = sample.clone();
         drop(sample);
         std::thread::sleep(std::time::Duration::from_millis(30));
         assert_eq!(pool.free.lock().unwrap().len(), 0, "returned while still held");
         drop(held);
         assert_eq!(wait_free(1), 1, "never returned after release");
-        let (slot, SendSample(back)) = pool.free.lock().unwrap().pop().unwrap();
+        let (slot, SendSample(back)) = pool.free.lock().unwrap().pop_front().unwrap();
         assert_eq!(slot, 3);
-        // Re-armed and released again: it comes back again.
         unsafe { back.cast::<IMFTrackedSample>().unwrap().SetAllocator(&returned, None).unwrap() };
         drop(back);
         assert_eq!(wait_free(1), 1);
-        // After close, released samples are freed instead of pooled.
-        let (_, SendSample(back)) = pool.free.lock().unwrap().pop().unwrap();
+        let (_, SendSample(back)) = pool.free.lock().unwrap().pop_front().unwrap();
         pool.closed.store(true, Ordering::Release);
         unsafe { back.cast::<IMFTrackedSample>().unwrap().SetAllocator(&returned, None).unwrap() };
         drop(back);

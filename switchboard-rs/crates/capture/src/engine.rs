@@ -289,6 +289,15 @@ impl Engine {
                     continue;
                 }
             };
+            if gpu.vendor_id == crate::amf::AMD_VENDOR_ID && crate::amf::abandoned() {
+                first_error.get_or_insert_with(|| {
+                    anyhow!(
+                        "hardware encoder: AMD's video encoder stopped working {} times; restart Switchboard to record again",
+                        crate::amf::ABANDON_LIMIT
+                    )
+                });
+                continue;
+            }
             let mut codec = cfg.codec;
             let mut note = None;
             if video::known_broken(&gpu, codec) {

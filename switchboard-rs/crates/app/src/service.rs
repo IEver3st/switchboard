@@ -31,20 +31,62 @@ pub enum Msg {
     Resume,
 }
 
-/// Retry delay after the engine fails at runtime (display unplugged,
-/// driver reset). Only armed while replay is enabled and failing.
 const RETRY_AFTER: Duration = Duration::from_secs(5);
-/// While a UI is connected, push live status once a second.
+const RETRY_AFTER_DEVICE_LOST: Duration = Duration::from_secs(10);
+const MAX_RECOVERIES: u32 = 3;
+const RECOVERY_WINDOW_SECS: u64 = 600;
+const RECOVERY_DELAYS: [Duration; 3] = [Duration::from_secs(10), Duration::from_secs(30), Duration::from_secs(60)];
 const UI_STATUS_INTERVAL: Duration = Duration::from_secs(1);
-/// While replay runs with no UI, check engine health every 5 s.
 const HEALTH_INTERVAL: Duration = Duration::from_secs(5);
 const APP_FOLLOW_INTERVAL: Duration = Duration::from_secs(1);
-/// Newest encoded video older than this restarts capture (the video thread's
-/// own watchdog normally fires first, after 4 s).
 const VIDEO_LAG_LIMIT: Duration = Duration::from_secs(12);
 const CHAT_APP_CHECK: Duration = Duration::from_secs(5);
 const START_AFTER_RESUME: Duration = Duration::from_secs(3);
 const START_IF_RESUME_MISSED: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy, Default)]
+pub struct Recovery {
+    count: u32,
+    window_start: u64,
+}
+
+impl Recovery {
+    pub fn from_args(args: &[String]) -> Option<Recovery> {
+        let raw = args.iter().find_map(|a| a.strip_prefix("--recover="))?;
+        let (c, w) = raw.split_once(',')?;
+        Some(Recovery { count: c.parse().ok()?, window_start: w.parse().ok()? })
+    }
+
+    fn now_secs() -> u64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+    }
+
+    fn can_auto_restart(&mut self) -> bool {
+        let now = Self::now_secs();
+        if self.window_start == 0 || now.saturating_sub(self.window_start) >= RECOVERY_WINDOW_SECS {
+            self.count = 0;
+            self.window_start = now;
+        }
+        self.count < MAX_RECOVERIES
+    }
+
+    fn delay(&self) -> Duration {
+        RECOVERY_DELAYS[(self.count as usize).min(RECOVERY_DELAYS.len() - 1)]
+    }
+
+    fn next_arg(&self, auto: bool) -> String {
+        if !auto {
+            return "--recover=0,0".into();
+        }
+        let now = Self::now_secs();
+        let (count, start) = if self.window_start == 0 || now.saturating_sub(self.window_start) >= RECOVERY_WINDOW_SECS {
+            (1, now)
+        } else {
+            (self.count.saturating_add(1), self.window_start)
+        };
+        format!("--recover={count},{start}")
+    }
+}
 
 #[derive(Default)]
 pub struct Carry {
@@ -67,6 +109,8 @@ struct Service<'a> {
     codecs: Option<(usize, Vec<switchboard_capture::VideoCodec>)>,
     saving: bool,
     retry_at: Option<Instant>,
+    recover_at: Option<Instant>,
+    recovery: Recovery,
     chat_check_at: Instant,
     ui_child: &'a mut Option<std::process::Child>,
     tx: mpsc::Sender<Msg>,
@@ -75,7 +119,15 @@ struct Service<'a> {
     updater: crate::update::Updater,
 }
 
-pub fn run(settings: Settings, rx: &mpsc::Receiver<Msg>, tx: mpsc::Sender<Msg>, main: MainThread, open_ui: bool, carry: &mut Carry) {
+pub fn run(
+    settings: Settings,
+    rx: &mpsc::Receiver<Msg>,
+    tx: mpsc::Sender<Msg>,
+    main: MainThread,
+    open_ui: bool,
+    recovery: Recovery,
+    carry: &mut Carry,
+) {
     let mut s = Service {
         settings,
         engine: None,
@@ -90,6 +142,8 @@ pub fn run(settings: Settings, rx: &mpsc::Receiver<Msg>, tx: mpsc::Sender<Msg>, 
         codecs: None,
         saving: false,
         retry_at: None,
+        recover_at: None,
+        recovery,
         chat_check_at: Instant::now() + CHAT_APP_CHECK,
         ui_child: &mut carry.ui_child,
         updater: crate::update::Updater::new(tx.clone()),
@@ -117,7 +171,7 @@ pub fn run(settings: Settings, rx: &mpsc::Receiver<Msg>, tx: mpsc::Sender<Msg>, 
             Some(UI_STATUS_INTERVAL)
         } else if s.engine.as_ref().is_some_and(|e| e.follows_app()) {
             Some(APP_FOLLOW_INTERVAL)
-        } else if s.engine.is_some() || s.retry_at.is_some() || s.auto.is_some() {
+        } else if s.engine.is_some() || s.retry_at.is_some() || s.recover_at.is_some() || s.auto.is_some() {
             Some(HEALTH_INTERVAL)
         } else {
             None
@@ -130,8 +184,6 @@ pub fn run(settings: Settings, rx: &mpsc::Receiver<Msg>, tx: mpsc::Sender<Msg>, 
                 }
                 match rx.recv_timeout(wait) {
                     Ok(m) => Some(m),
-                    // Either the tick or an Auto Capture deadline is due;
-                    // the tick advances only when it actually runs below.
                     Err(mpsc::RecvTimeoutError::Timeout) => None,
                     Err(mpsc::RecvTimeoutError::Disconnected) => return,
                 }
@@ -149,12 +201,12 @@ pub fn run(settings: Settings, rx: &mpsc::Receiver<Msg>, tx: mpsc::Sender<Msg>, 
             }
             None => {}
         }
-        // Run the periodic tick whenever it's due, including when messages
-        // keep arriving before the timeout would fire.
         if let Some(d) = interval
             && Instant::now() >= next_tick
         {
-            s.tick();
+            if !s.tick() {
+                return;
+            }
             next_tick = Instant::now() + d;
         }
         s.auto_step();
@@ -216,8 +268,15 @@ impl Service<'_> {
             Msg::Suspend => self.suspend(),
             Msg::Resume => {
                 if self.settings.replay_enabled && self.engine.is_none() {
-                    switchboard_log::log!("resumed from sleep; restarting Instant Replay");
-                    self.retry_at = Some(Instant::now() + START_AFTER_RESUME);
+                    if switchboard_capture::encoder_abandoned() {
+                        if self.recovery.can_auto_restart() {
+                            switchboard_log::log!("resumed from sleep; restarting Switchboard to recover");
+                            self.recover_at = Some(Instant::now() + START_AFTER_RESUME);
+                        }
+                    } else {
+                        switchboard_log::log!("resumed from sleep; restarting Instant Replay");
+                        self.retry_at = Some(Instant::now() + START_AFTER_RESUME);
+                    }
                 }
             }
             Msg::AutoSaved(req, result) => self.auto_saved(*req, result),
@@ -239,6 +298,9 @@ impl Service<'_> {
                     self.settings.replay_enabled = enabled;
                     let _ = self.settings.save();
                     if enabled {
+                        if switchboard_capture::encoder_abandoned() && !self.saving && self.restart_service(false) {
+                            return false;
+                        }
                         self.sync_auto();
                         self.start_engine();
                     } else {
@@ -252,9 +314,9 @@ impl Service<'_> {
                 Request::SetGuide { enabled } => {
                     let mut new = self.settings.clone();
                     new.vertical_guide.enabled = enabled;
-                    self.apply_settings(new);
+                    return self.apply_settings(new);
                 }
-                Request::ApplySettings { settings } => self.apply_settings(settings),
+                Request::ApplySettings { settings } => return self.apply_settings(settings),
                 Request::UpdateClip { file, favorite, title } => {
                     // Only plain file names inside the clips folder.
                     let safe = !file.is_empty() && !file.contains(['/', '\\', ':']) && file.ends_with(".mp4");
@@ -326,6 +388,11 @@ impl Service<'_> {
                         }
                     }
                 }
+                Request::RestartService => {
+                    if !self.saving && self.restart_service(false) {
+                        return false;
+                    }
+                }
                 Request::OpenUi => self.open_ui(),
                 Request::Quit => {
                     crate::ffmpeg_setup::cancel();
@@ -344,18 +411,15 @@ impl Service<'_> {
         true
     }
 
-    fn tick(&mut self) {
+    fn tick(&mut self) -> bool {
         if let Some(engine) = &self.engine {
-            // The video thread reports its own failures, stalls included; the
-            // lag check also covers a thread stuck inside a driver call.
             let error = engine.status().video_error.or_else(|| {
                 (engine.video_lag() > VIDEO_LAG_LIMIT).then(|| "the video encoder stopped responding".to_string())
             });
             if let Some(err) = error {
                 switchboard_log::log!("replay failed: {err}");
                 self.stop_engine();
-                self.replay = ReplayState::Failed { message: err };
-                self.retry_at = Some(Instant::now() + RETRY_AFTER);
+                self.record_failure(err);
                 self.sync_tray();
             } else {
                 engine.follow_app();
@@ -364,13 +428,82 @@ impl Service<'_> {
                     engine.follow_chat_app();
                 }
             }
-        } else if let Some(at) = self.retry_at
-            && Instant::now() >= at && self.settings.replay_enabled {
-                self.start_engine();
+        } else if let Some(at) = self.recover_at
+            && Instant::now() >= at
+            && self.settings.replay_enabled
+            && !self.saving
+        {
+            self.recover_at = None;
+            if self.restart_service(true) {
+                return false;
             }
+            self.replay = ReplayState::Failed {
+                message: "AMD's video encoder stopped working; restart Switchboard to record again".into(),
+                needs_restart: true,
+                restarting: false,
+            };
+            self.sync_tray();
+        } else if let Some(at) = self.retry_at
+            && Instant::now() >= at
+            && self.settings.replay_enabled
+        {
+            self.start_engine();
+        }
         if !self.subscribers.is_empty() {
             self.broadcast_state();
         }
+        true
+    }
+
+    fn record_failure(&mut self, err: String) {
+        if needs_process_recovery(&err) {
+            self.retry_at = None;
+            if self.recovery.can_auto_restart() {
+                self.recover_at = Some(Instant::now() + self.recovery.delay());
+                self.replay = ReplayState::Failed {
+                    message: "AMD's video encoder stopped working. Restarting Switchboard to recover".into(),
+                    needs_restart: false,
+                    restarting: true,
+                };
+            } else {
+                self.recover_at = None;
+                self.replay = ReplayState::Failed { message: err, needs_restart: true, restarting: false };
+            }
+            return;
+        }
+        self.recover_at = None;
+        let delay = if is_device_lost(&err) { RETRY_AFTER_DEVICE_LOST } else { RETRY_AFTER };
+        self.replay = ReplayState::Failed { message: err, needs_restart: false, restarting: false };
+        self.retry_at = Some(Instant::now() + delay);
+    }
+
+    fn restart_service(&mut self, auto: bool) -> bool {
+        let Ok(exe) = std::env::current_exe() else { return false };
+        let arg = self.recovery.next_arg(auto);
+        if auto {
+            switchboard_log::log!(
+                "restarting Switchboard to recover AMD's video encoder (attempt {}/{})",
+                self.recovery.count + 1,
+                MAX_RECOVERIES
+            );
+        } else {
+            switchboard_log::log!("restarting Switchboard to recover Instant Replay");
+        }
+        crate::ffmpeg_setup::cancel();
+        self.stop_engine();
+        if let Some(mut a) = self.auto.take() {
+            drop(a.shutdown());
+        }
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.arg("--background").arg(&arg);
+        if let Err(e) = cmd.spawn() {
+            switchboard_log::log!("couldn't restart Switchboard: {e}");
+            return false;
+        }
+        self.broadcast(Event::Restarting);
+        std::thread::sleep(Duration::from_millis(100));
+        self.main.quit();
+        true
     }
 
     fn start_engine(&mut self) {
@@ -383,14 +516,15 @@ impl Service<'_> {
                 self.engine = Some(Arc::new(engine));
                 self.replay = ReplayState::Running;
                 self.retry_at = None;
+                self.recover_at = None;
                 if let Some(a) = &mut self.auto {
                     a.capture_started(self.settings.replay_seconds);
                 }
             }
             Err(e) => {
-                switchboard_log::log!("replay couldn't start: {e:#}");
-                self.replay = ReplayState::Failed { message: format!("{e:#}") };
-                self.retry_at = Some(Instant::now() + RETRY_AFTER);
+                let msg = format!("{e:#}");
+                switchboard_log::log!("replay couldn't start: {msg}");
+                self.record_failure(msg);
             }
         }
         self.sync_tray();
@@ -398,16 +532,15 @@ impl Service<'_> {
     }
 
     fn stop_engine(&mut self) {
-        // Pending Auto Capture windows are saved before the ring goes away.
         if let (Some(a), Some(engine)) = (&mut self.auto, self.engine.clone()) {
             for req in a.capture_stopping() {
                 let result = self.save_auto_window(&engine, &req);
                 self.auto_saved(req, result);
             }
         }
-        // A save in progress holds its own Arc; the engine stops when it ends.
         self.engine = None;
         self.retry_at = None;
+        self.recover_at = None;
     }
 
     fn suspend(&mut self) {
@@ -517,7 +650,7 @@ impl Service<'_> {
         }
     }
 
-    fn apply_settings(&mut self, new: Settings) {
+    fn apply_settings(&mut self, new: Settings) -> bool {
         let mut new = new.sanitized();
         new.display_id = match self.displays.get(new.display_index) {
             Some(d) if new.display_index != self.settings.display_index => Some(d.id.clone()),
@@ -549,6 +682,9 @@ impl Service<'_> {
         if hotkey_changed {
             self.main.set_hotkey(self.settings.hotkey.clone());
         }
+        if self.settings.replay_enabled && switchboard_capture::encoder_abandoned() && !self.saving && self.restart_service(false) {
+            return false;
+        }
         if self.settings.replay_enabled && (restart || replay_changed || self.engine.is_none()) {
             self.start_engine();
         } else if !self.settings.replay_enabled {
@@ -557,6 +693,7 @@ impl Service<'_> {
         }
         self.sync_tray();
         self.broadcast_state();
+        true
     }
 
     fn open_ui(&mut self) {
@@ -747,10 +884,25 @@ impl Service<'_> {
             },
             ReplayState::Starting => "Switchboard \u{b7} starting Instant Replay".into(),
             ReplayState::Off => "Switchboard \u{b7} Instant Replay off".into(),
+            ReplayState::Failed { restarting: true, .. } => "Switchboard \u{b7} restarting Instant Replay".into(),
             ReplayState::Failed { .. } => "Switchboard \u{b7} Instant Replay failed".into(),
         };
         self.main.update_tray(replay_on, tooltip, self.settings.hotkey.clone());
     }
+}
+
+fn is_device_lost(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("0x887a0005")
+        || lower.contains("0x887a0006")
+        || lower.contains("0x887a0007")
+        || lower.contains("0x887a0020")
+        || lower.contains("gpu reset")
+}
+
+fn needs_process_recovery(err: &str) -> bool {
+    switchboard_capture::encoder_abandoned()
+        || (switchboard_capture::encoder_abandoned_count() > 0 && is_device_lost(err))
 }
 
 fn guarded(save: impl FnOnce() -> Result<SavedClip, String>) -> Result<SavedClip, String> {

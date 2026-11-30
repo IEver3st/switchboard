@@ -28,6 +28,14 @@ pub use engine::{
 pub use video::VideoCodec;
 pub use gpu::{DisplayInfo, list_displays};
 
+pub fn encoder_abandoned() -> bool {
+    amf::abandoned()
+}
+
+pub fn encoder_abandoned_count() -> u32 {
+    amf::abandoned_count()
+}
+
 /// Private bytes and working set of this process, in bytes.
 pub fn process_memory() -> (u64, u64) {
     use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};

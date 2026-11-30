@@ -61,13 +61,12 @@ fn main() -> anyhow::Result<()> {
     }
     let background = args.iter().any(|a| a == "--background");
     let after_update = args.iter().any(|a| a == "--after-update");
+    let recovery = service::Recovery::from_args(&args);
+    let wait_previous = after_update || recovery.is_some();
 
-    // Single instance per user session. A second launch asks the running
-    // one to show its window. After an update, wait for the old version to
-    // finish exiting instead.
     let mut _mutex = unsafe { CreateMutexW(None, false, w!("Local\\SwitchboardNative")) }?;
     let mut waited = 0;
-    while after_update && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS && waited < 100 {
+    while wait_previous && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS && waited < 100 {
         unsafe {
             let _ = windows::Win32::Foundation::CloseHandle(_mutex);
         }
@@ -85,14 +84,13 @@ fn main() -> anyhow::Result<()> {
     start_log("service");
     switchboard_log::log!("Switchboard {} started ({})", env!("CARGO_PKG_VERSION"), protocol::BUILD);
     update::cleanup_previous();
-    // A downloaded update installs when the app starts, before capture does.
     if !update::is_dev_build()
         && let Some((_, staged)) = update::staged()
         && update::install(&staged, !background).is_ok()
     {
         return Ok(());
     }
-    tray::run(!background)
+    tray::run(!background, recovery.unwrap_or_default())
 }
 
 fn start_log(role: &str) {

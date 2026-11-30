@@ -1,9 +1,8 @@
-use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::mem::{offset_of, size_of};
 use std::ptr::null_mut;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use anyhow::{Result, anyhow, bail};
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
@@ -13,7 +12,7 @@ use windows::core::{GUID, Interface, PCWSTR, s, w};
 
 use crate::clock::{HNS_PER_SECOND, now_hns};
 use crate::gpu::Gpu;
-use crate::video::VideoCodec;
+use crate::video::{SendSample, VideoCodec};
 
 const AMF_OK: i32 = 0;
 const AMF_EOF: i32 = 23;
@@ -282,21 +281,59 @@ pub(crate) fn supports(gpu: &Gpu, codec: VideoCodec) -> bool {
 const UNRESPONSIVE_HNS: i64 = HNS_PER_SECOND;
 pub(crate) const ABANDON_LIMIT: u32 = 2;
 static ABANDONED: AtomicU32 = AtomicU32::new(0);
+const SLOT_CAP: usize = 16;
 
 pub(crate) fn abandoned() -> bool {
     ABANDONED.load(Ordering::Relaxed) >= ABANDON_LIMIT
+}
+
+pub(crate) fn abandoned_count() -> u32 {
+    ABANDONED.load(Ordering::Relaxed)
 }
 
 pub(crate) fn record_abandon() {
     ABANDONED.fetch_add(1, Ordering::Relaxed);
 }
 
+#[repr(C)]
+struct SurfaceObserverVtbl {
+    on_release: unsafe extern "system" fn(*mut c_void, *mut c_void),
+}
+
+#[repr(C)]
+struct SurfaceSlot {
+    vtbl: *const SurfaceObserverVtbl,
+    busy: AtomicBool,
+    sample: Mutex<Option<SendSample>>,
+    in_flight: Arc<AtomicU32>,
+    abandoned: Arc<AtomicBool>,
+}
+
+const _: () = {
+    assert!(offset_of!(SurfaceSlot, vtbl) == 0);
+};
+
+unsafe extern "system" fn on_surface_release(this: *mut c_void, _surface: *mut c_void) {
+    let slot = unsafe { &*(this as *const SurfaceSlot) };
+    let sample = slot.sample.lock().unwrap().take();
+    let abandoned = slot.abandoned.load(Ordering::Acquire);
+    slot.busy.store(false, Ordering::Release);
+    slot.in_flight.fetch_sub(1, Ordering::AcqRel);
+    if abandoned {
+        std::mem::forget(sample);
+    }
+}
+
+static SURFACE_OBSERVER_VTBL: SurfaceObserverVtbl = SurfaceObserverVtbl { on_release: on_surface_release };
+
 pub(crate) struct AmfEncoder {
     context: *mut c_void,
     component: *mut c_void,
     device: ID3D11Device,
     names: Names,
-    held: VecDeque<(i64, IMFSample)>,
+    slots: Vec<*mut SurfaceSlot>,
+    in_flight: Arc<AtomicU32>,
+    abandoned: Arc<AtomicBool>,
     full: bool,
     keyframe_interval: u64,
     submitted: u64,
@@ -314,12 +351,27 @@ impl AmfEncoder {
             bail!("AMD's video encoder stopped working {ABANDON_LIMIT} times; restart Switchboard to record again");
         }
         let factory = factory()?;
+        let in_flight = Arc::new(AtomicU32::new(0));
+        let abandoned = Arc::new(AtomicBool::new(false));
+        let slots = (0..SLOT_CAP)
+            .map(|_| {
+                Box::into_raw(Box::new(SurfaceSlot {
+                    vtbl: &SURFACE_OBSERVER_VTBL,
+                    busy: AtomicBool::new(false),
+                    sample: Mutex::new(None),
+                    in_flight: in_flight.clone(),
+                    abandoned: abandoned.clone(),
+                }))
+            })
+            .collect();
         let mut enc = AmfEncoder {
             context: null_mut(),
             component: null_mut(),
             device: gpu.device.clone(),
             names: names(codec),
-            held: VecDeque::new(),
+            slots,
+            in_flight,
+            abandoned,
             full: false,
             keyframe_interval: fps.max(1) as u64,
             submitted: 0,
@@ -413,19 +465,46 @@ impl AmfEncoder {
         !self.full
     }
 
+    fn take_slot(&self) -> Option<*mut SurfaceSlot> {
+        for &ptr in &self.slots {
+            let slot = unsafe { &*ptr };
+            if slot.busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                return Some(ptr);
+            }
+        }
+        None
+    }
+
     pub fn submit(&mut self, sample: IMFSample, time: i64, duration: i64, returned: &IMFAsyncCallback) -> Result<bool> {
         unsafe {
             sample.cast::<IMFTrackedSample>()?.SetAllocator(returned, None)?;
+            let Some(slot_ptr) = self.take_slot() else {
+                self.full = true;
+                return Ok(false);
+            };
             let buffer: IMFDXGIBuffer = sample.GetBufferByIndex(0)?.cast()?;
             let mut texture = null_mut();
             buffer.GetResource(&ID3D11Texture2D::IID, &mut texture)?;
             let texture = ID3D11Texture2D::from_raw(texture);
+            let slot = &*slot_ptr;
+            *slot.sample.lock().unwrap() = Some(SendSample(sample));
+            let was_idle = self.in_flight.fetch_add(1, Ordering::AcqRel) == 0;
             let mut surface = null_mut();
             let c = vtbl::<ContextVtbl>(self.context);
-            check(
-                (c.create_surface_from_dx11_native)(self.context, texture.as_raw(), &mut surface, null_mut()),
-                "CreateSurfaceFromDX11Native",
-            )?;
+            let rc = (c.create_surface_from_dx11_native)(
+                self.context,
+                texture.as_raw(),
+                &mut surface,
+                slot_ptr as *mut c_void,
+            );
+            if rc != AMF_OK || surface.is_null() {
+                let sample = slot.sample.lock().unwrap().take();
+                slot.busy.store(false, Ordering::Release);
+                self.in_flight.fetch_sub(1, Ordering::AcqRel);
+                drop(sample);
+                check(rc, "CreateSurfaceFromDX11Native")?;
+                bail!("AMF CreateSurfaceFromDX11Native returned null");
+            }
             let d = vtbl::<DataVtbl>(surface);
             (d.set_pts)(surface, time);
             (d.set_duration)(surface, duration);
@@ -441,11 +520,10 @@ impl AmfEncoder {
             release(surface);
             match r {
                 AMF_OK => {
-                    if self.held.is_empty() {
+                    if was_idle {
                         self.progress_hns = now_hns();
                     }
                     self.submitted += 1;
-                    self.held.push_back((time, sample));
                     Ok(true)
                 }
                 AMF_INPUT_FULL => {
@@ -496,9 +574,6 @@ impl AmfEncoder {
             let (native, size) = ((b.get_native)(buffer) as *const u8, (b.get_size)(buffer));
             let result = if native.is_null() || size == 0 { Ok(()) } else { sink(time, key, std::slice::from_raw_parts(native, size)) };
             release(buffer);
-            while self.held.front().is_some_and(|(t, _)| *t <= time) {
-                self.held.pop_front();
-            }
             self.full = false;
             self.progress_hns = now_hns();
             result
@@ -512,9 +587,10 @@ impl AmfEncoder {
         if let Err(e) = unsafe { self.device.GetDeviceRemovedReason() } {
             return Some(format!("the graphics device was lost ({:#010x})", e.code().0));
         }
+        let held = self.in_flight.load(Ordering::Acquire);
         let quiet = now_hns() - self.progress_hns;
-        (!self.held.is_empty() && quiet > UNRESPONSIVE_HNS)
-            .then(|| format!("it held {} frames without output for {} ms", self.held.len(), quiet / 10_000))
+        (held > 0 && quiet > UNRESPONSIVE_HNS)
+            .then(|| format!("it held {held} frames without output for {} ms", quiet / 10_000))
     }
 }
 
@@ -522,7 +598,7 @@ impl Drop for AmfEncoder {
     fn drop(&mut self) {
         if let Some(why) = self.broken() {
             switchboard_log::log!("video: {} stopped working ({why}); leaving it to the driver instead of shutting it down", self.name);
-            std::mem::forget(std::mem::take(&mut self.held));
+            self.abandoned.store(true, Ordering::Release);
             record_abandon();
             return;
         }
@@ -531,10 +607,16 @@ impl Drop for AmfEncoder {
                 (vtbl::<ComponentVtbl>(self.component).terminate)(self.component);
                 release(self.component);
             }
-            self.held.clear();
             if !self.context.is_null() {
                 (vtbl::<ContextVtbl>(self.context).terminate)(self.context);
                 release(self.context);
+            }
+            if self.in_flight.load(Ordering::Acquire) == 0 {
+                for ptr in self.slots.drain(..) {
+                    drop(Box::from_raw(ptr));
+                }
+            } else {
+                self.abandoned.store(true, Ordering::Release);
             }
         }
     }

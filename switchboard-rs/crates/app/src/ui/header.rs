@@ -28,7 +28,9 @@ const LENGTHS: [(u32, &str); 7] =
 
 impl App {
     fn recorder(&self) -> Recorder {
+        let recovering = self.recover_until.is_some_and(|u| std::time::Instant::now() < u);
         match (self.conn(), self.state.as_ref().map(|s| &s.replay)) {
+            (Conn::Offline, _) if recovering => Recorder::Connecting,
             (Conn::Offline, _) => Recorder::Offline,
             (_, None) => Recorder::Connecting,
             (_, Some(ReplayState::Off)) => Recorder::Off,
@@ -469,10 +471,13 @@ impl App {
                         (Recorder::Starting, _) => "Starting capture and the video encoder\u{2026}".into(),
                         (Recorder::Off, _) => "Turn it on to keep recent gameplay ready to save.".into(),
                         (Recorder::Failed, Some(s)) => match &s.replay {
-                            ReplayState::Failed { message } => format!("{message}. Trying again automatically."),
+                            ReplayState::Failed { message, restarting: true, .. } => format!("{message}\u{2026}"),
+                            ReplayState::Failed { message, needs_restart: true, .. } => message.clone(),
+                            ReplayState::Failed { message, .. } => format!("{message}. Trying again automatically."),
                             _ => String::new(),
                         },
                         (Recorder::Offline, _) => "Switchboard isn't running in the background, so clips can't be saved.".into(),
+                        _ if self.recover_until.is_some_and(|u| std::time::Instant::now() < u) => "Restarting Switchboard\u{2026}".into(),
                         _ => "Connecting to Switchboard\u{2026}".into(),
                     };
                     ui.label(RichText::new(desc).font(font(12.5)).color(if rec == Recorder::Failed { DANGER } else { TEXT_DESCRIPTION }));
@@ -512,9 +517,21 @@ impl App {
                         ui.label(RichText::new(format!("Shortcut unavailable: {err}")).font(font(12.0)).color(WARNING));
                     }
                     ui.add_space(12.0);
-                    if button(ui, Kind::Secondary, Some(icon::SETTINGS), "Replay settings", true).clicked() {
-                        self.open_settings();
-                    }
+                    ui.horizontal(|ui| {
+                        if matches!(
+                            (rec, &state),
+                            (Recorder::Failed, Some(s)) if matches!(s.replay, ReplayState::Failed { needs_restart: true, .. })
+                        ) {
+                            if button(ui, Kind::Primary, None, "Restart Switchboard", true).clicked() {
+                                self.recover_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(12));
+                                self.link.send(Request::RestartService);
+                            }
+                            ui.add_space(8.0);
+                        }
+                        if button(ui, Kind::Secondary, Some(icon::SETTINGS), "Replay settings", true).clicked() {
+                            self.open_settings();
+                        }
+                    });
                 });
         });
         let clicked_outside = ctx.input(|i| {

@@ -46,7 +46,7 @@ pub fn report(state: Option<&ServiceState>, ui_memory: u64) -> String {
                 ReplayState::Off => "off".to_string(),
                 ReplayState::Starting => "starting".to_string(),
                 ReplayState::Running => "running".to_string(),
-                ReplayState::Failed { message } => format!("failed: {message}"),
+                ReplayState::Failed { message, .. } => format!("failed: {message}"),
             };
             let _ = writeln!(out, "Replay: {replay}");
             if let Some(i) = &st.info {

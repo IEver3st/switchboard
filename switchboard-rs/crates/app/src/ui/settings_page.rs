@@ -643,7 +643,7 @@ impl App {
                 ReplayState::Off => "off".into(),
                 ReplayState::Starting => "starting".into(),
                 ReplayState::Running => "running".into(),
-                ReplayState::Failed { message } => format!("failed: {message}"),
+                ReplayState::Failed { message, .. } => format!("failed: {message}"),
             },
         ));
         if let Some(i) = &st.info {

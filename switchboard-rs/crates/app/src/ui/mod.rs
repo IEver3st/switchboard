@@ -111,6 +111,7 @@ pub(crate) struct App {
     hotkey_hint: Option<String>,
     folder_pick: Option<mpsc::Receiver<Option<PathBuf>>>,
     reconnect_at: Option<Instant>,
+    recover_until: Option<Instant>,
     ui_memory: (u64, Instant),
     focus_search: bool,
     focused: bool,
@@ -183,6 +184,7 @@ impl App {
             hotkey_hint: None,
             folder_pick: None,
             reconnect_at: None,
+            recover_until: None,
             ui_memory: (process_memory().0, Instant::now()),
             focus_search: false,
             focused: true,
@@ -261,7 +263,10 @@ impl App {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
-                // Give the old process time to exit and release its single-instance lock.
+                Event::Restarting => {
+                    self.recover_until = Some(Instant::now() + Duration::from_secs(12));
+                    self.reconnect_at = Some(Instant::now() + Duration::from_millis(600));
+                }
                 Event::Shutdown if self.restarting => self.restart_at = Some(Instant::now() + Duration::from_millis(900)),
                 Event::Shutdown => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                 Event::LibraryChanged => self.lib.reload_index(),
@@ -305,6 +310,14 @@ impl App {
             } else {
                 ctx.request_repaint_after(at - Instant::now());
             }
+        }
+        if self.conn() == Conn::Connected {
+            self.recover_until = None;
+        } else if self.conn() == Conn::Offline
+            && self.reconnect_at.is_none()
+            && self.recover_until.is_some_and(|u| Instant::now() < u)
+        {
+            self.reconnect_at = Some(Instant::now() + Duration::from_millis(500));
         }
         if let Some(at) = self.reconnect_at {
             if Instant::now() >= at {

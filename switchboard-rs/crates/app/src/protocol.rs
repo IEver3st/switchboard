@@ -27,6 +27,7 @@ pub enum Request {
     /// Restart into the downloaded version.
     InstallUpdate,
     InstallFfmpeg,
+    RestartService,
     OpenUi,
     Quit,
 }
@@ -37,7 +38,13 @@ pub enum ReplayState {
     Off,
     Starting,
     Running,
-    Failed { message: String },
+    Failed {
+        message: String,
+        #[serde(default)]
+        needs_restart: bool,
+        #[serde(default)]
+        restarting: bool,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -92,5 +99,6 @@ pub enum Event {
     /// library.json changed; reload it.
     LibraryChanged,
     Focus,
+    Restarting,
     Shutdown,
 }

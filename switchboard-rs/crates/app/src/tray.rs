@@ -78,7 +78,7 @@ impl MainThread {
     }
 }
 
-pub fn run(open_ui: bool) -> Result<()> {
+pub fn run(open_ui: bool, recovery: service::Recovery) -> Result<()> {
     // Crisp tray menu and saved-clip notice on scaled displays.
     unsafe {
         let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
@@ -192,7 +192,7 @@ pub fn run(open_ui: bool) -> Result<()> {
     let service_tx = tx.clone();
     std::thread::Builder::new()
         .name("sb-service".into())
-        .spawn(move || supervise(settings, rx, service_tx, service_main, open_ui))?;
+        .spawn(move || supervise(settings, rx, service_tx, service_main, open_ui, recovery))?;
 
     let mut toast = Toast::default();
     let mut guide = Guide::default();
@@ -257,18 +257,27 @@ pub fn run(open_ui: bool) -> Result<()> {
 const RESTART_WINDOW: std::time::Duration = std::time::Duration::from_secs(600);
 const MAX_RESTARTS: usize = 3;
 
-fn supervise(settings: Settings, rx: mpsc::Receiver<Msg>, tx: mpsc::Sender<Msg>, main: MainThread, open_ui: bool) {
+fn supervise(
+    settings: Settings,
+    rx: mpsc::Receiver<Msg>,
+    tx: mpsc::Sender<Msg>,
+    main: MainThread,
+    open_ui: bool,
+    recovery: service::Recovery,
+) {
     let mut carry = service::Carry::default();
     let mut restarts: Vec<std::time::Instant> = Vec::new();
     let mut first = Some(settings);
+    let mut recovery = Some(recovery);
     if switchboard_log::take_unseen_crash().is_some() {
         main.toast(false, "Switchboard ran into a problem last time".into(), "Details are in Settings > Diagnostics.".into());
     }
     loop {
         let settings = first.take().unwrap_or_else(Settings::load);
         let open = open_ui && restarts.is_empty();
+        let rec = recovery.take().unwrap_or_default();
         let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            service::run(settings, &rx, tx.clone(), main.clone(), open, &mut carry)
+            service::run(settings, &rx, tx.clone(), main.clone(), open, rec, &mut carry)
         }));
         if run.is_ok() {
             return;
