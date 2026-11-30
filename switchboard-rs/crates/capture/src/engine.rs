@@ -342,7 +342,7 @@ impl Engine {
             shared.last_frame_hns.store(now_hns(), Ordering::Relaxed);
             shared
         } else {
-            let capture = Capture::start_display(&gpu, &display, cfg.fps, cfg.cursor).context("display capture")?;
+            let capture = Capture::start_display(&gpu, &display, cfg.cursor).context("display capture")?;
             let shared = capture.shared.clone();
             *workers.capture.lock().unwrap() = Some(capture);
             shared
@@ -740,7 +740,11 @@ impl Engine {
         let v_end = vpk.last().map(|p| p.pts + p.dur).unwrap();
 
         const VIDEO_TS: u32 = 90_000;
-        let to_90k = |hns: i64| (hns as i128 * VIDEO_TS as i128 / HNS_PER_SECOND as i128) as i64;
+        let to_90k = |hns: i64| {
+            let num = hns as i128 * VIDEO_TS as i128;
+            let half = HNS_PER_SECOND as i128 / 2;
+            ((if num >= 0 { num + half } else { num - half }) / HNS_PER_SECOND as i128) as i64
+        };
         let mut tracks = Vec::new();
         let samples = vpk
             .iter()

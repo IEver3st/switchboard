@@ -76,6 +76,8 @@ pub fn hvcc(vps: &[u8], sps: &[u8], pps: &[u8]) -> Vec<u8> {
 
 const OBU_SEQUENCE_HEADER: u8 = 1;
 const OBU_TEMPORAL_DELIMITER: u8 = 2;
+const OBU_FRAME_HEADER: u8 = 3;
+const OBU_FRAME: u8 = 6;
 const OBU_PADDING: u8 = 15;
 
 fn leb128(data: &[u8]) -> Option<(u64, usize)> {
@@ -101,9 +103,19 @@ fn write_leb128(mut v: u64, out: &mut Vec<u8>) {
     }
 }
 
+fn seq_reduced(seq_obu: &[u8]) -> bool {
+    let Some(&header) = seq_obu.first() else { return false };
+    let mut start = 1 + (header & 0x04 != 0) as usize;
+    if header & 0x02 != 0 {
+        start += leb128(seq_obu.get(start..).unwrap_or(&[])).map_or(0, |v| v.1);
+    }
+    seq_obu.get(start).is_some_and(|&b| b & 0x08 != 0)
+}
+
 pub fn av1_temporal_unit(data: &[u8], out: &mut Vec<u8>, seq: &mut Vec<u8>) -> bool {
     out.clear();
-    let mut has_seq = false;
+    let mut key = false;
+    let mut reduced = seq_reduced(seq);
     let mut pos = 0;
     while pos < data.len() {
         let header = data[pos];
@@ -126,24 +138,29 @@ pub fn av1_temporal_unit(data: &[u8], out: &mut Vec<u8>, seq: &mut Vec<u8>) -> b
         let end = (start + payload_len).min(data.len());
         let payload = &data[start..end];
         if kind != OBU_TEMPORAL_DELIMITER && kind != OBU_PADDING {
-            let mut obu = Vec::with_capacity(head_len + 8 + payload.len());
-            obu.push(header | 0x02);
+            let obu_start = out.len();
+            out.push(header | 0x02);
             if ext {
-                obu.push(data[pos + 1]);
+                out.push(data[pos + 1]);
             }
-            write_leb128(payload.len() as u64, &mut obu);
-            obu.extend_from_slice(payload);
+            write_leb128(payload.len() as u64, out);
+            out.extend_from_slice(payload);
             if kind == OBU_SEQUENCE_HEADER {
-                has_seq = true;
-                if *seq != obu {
-                    *seq = obu.clone();
+                reduced = payload.first().is_some_and(|&b| b & 0x08 != 0);
+                let obu = &out[obu_start..];
+                if seq.as_slice() != obu {
+                    seq.clear();
+                    seq.extend_from_slice(obu);
                 }
+            } else if (kind == OBU_FRAME || kind == OBU_FRAME_HEADER)
+                && payload.first().is_some_and(|&b| reduced || (b & 0xf0) == 0x10)
+            {
+                key = true;
             }
-            out.extend_from_slice(&obu);
         }
         pos = end;
     }
-    has_seq
+    key
 }
 
 struct Bits<'a> {

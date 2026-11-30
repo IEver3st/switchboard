@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use windows::Foundation::{TimeSpan, TypedEventHandler};
+use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
@@ -23,7 +23,7 @@ use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemIntero
 use windows::core::{IInspectable, Interface};
 
 use crate::clock::now_hns;
-use crate::gpu::{DisplayInfo, Gpu, monitor_is, sdr_white_scale};
+use crate::gpu::{DisplayInfo, Gpu, monitor_is, resolve_monitor, sdr_white_scale};
 use crate::tonemap::{self, ToneMap};
 
 #[derive(Default)]
@@ -68,12 +68,12 @@ pub struct Capture {
 pub struct Target {
     monitor: isize,
     window: isize,
+    display_id: String,
     device_name: String,
-    fps: u32,
     cursor: bool,
 }
 
-const BUFFERS: i32 = 2;
+const BUFFERS: i32 = 3;
 const HDR_CHECK: Duration = Duration::from_secs(2);
 
 struct Hdr {
@@ -125,14 +125,20 @@ impl Hdr {
 }
 
 impl Capture {
-    pub fn start_display(gpu: &Gpu, display: &DisplayInfo, fps: u32, cursor: bool) -> Result<Capture> {
+    pub fn start_display(gpu: &Gpu, display: &DisplayInfo, cursor: bool) -> Result<Capture> {
         let shared = Arc::new(CaptureShared::default());
         shared.last_frame_hns.store(now_hns(), Ordering::Relaxed);
-        let target = Target { monitor: display.hmonitor().0 as isize, window: 0, device_name: display.device_name.clone(), fps, cursor };
+        let target = Target {
+            monitor: display.hmonitor().0 as isize,
+            window: 0,
+            display_id: display.id.clone(),
+            device_name: display.device_name.clone(),
+            cursor,
+        };
         Self::start(gpu, target, shared)
     }
 
-    pub fn start_window(gpu: &Gpu, hwnd: isize, fps: u32, cursor: bool, shared: Arc<CaptureShared>) -> Result<Capture> {
+    pub fn start_window(gpu: &Gpu, hwnd: isize, cursor: bool, shared: Arc<CaptureShared>) -> Result<Capture> {
         use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFOEXW, MonitorFromWindow};
         let monitor = unsafe { MonitorFromWindow(HWND(hwnd as *mut core::ffi::c_void), MONITOR_DEFAULTTONEAREST) };
         let mut info = MONITORINFOEXW::default();
@@ -143,25 +149,29 @@ impl Capture {
             String::new()
         };
         shared.last_frame_hns.store(now_hns(), Ordering::Relaxed);
-        Self::start(gpu, Target { monitor: monitor.0 as isize, window: hwnd, device_name, fps, cursor }, shared)
+        Self::start(gpu, Target { monitor: monitor.0 as isize, window: hwnd, display_id: String::new(), device_name, cursor }, shared)
     }
 
     pub fn target(&self) -> Target {
         self.target.clone()
     }
 
-    pub fn reopen(gpu: &Gpu, target: Target, shared: Arc<CaptureShared>) -> Result<Capture> {
+    pub fn reopen(gpu: &Gpu, mut target: Target, shared: Arc<CaptureShared>) -> Result<Capture> {
         if target.window != 0 && !crate::apps::window_alive(target.window) {
             bail!("the recorded app's window closed");
         }
         if target.window == 0 && !monitor_is(target.monitor, &target.device_name) {
-            bail!("{} is no longer the same display", target.device_name);
+            let Some((monitor, device_name)) = resolve_monitor(&target.display_id, &target.device_name) else {
+                bail!("{} is no longer the same display", target.device_name);
+            };
+            target.monitor = monitor;
+            target.device_name = device_name;
         }
         Self::start(gpu, target, shared)
     }
 
     fn start(gpu: &Gpu, target: Target, shared: Arc<CaptureShared>) -> Result<Capture> {
-        let (fps, cursor) = (target.fps, target.cursor);
+        let cursor = target.cursor;
         let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
         let item: GraphicsCaptureItem = if target.window != 0 {
             unsafe { interop.CreateForWindow(HWND(target.window as *mut core::ffi::c_void)) }.context("CreateForWindow")?
@@ -180,10 +190,7 @@ impl Capture {
         let hdr = Mutex::new(hdr);
         let session = pool.CreateCaptureSession(&item)?;
         let _ = session.SetIsCursorCaptureEnabled(cursor);
-        // Windows 11: no yellow border; ignored where unsupported.
         let _ = session.SetIsBorderRequired(false);
-        // Windows 11 24H2: no point delivering frames faster than we encode.
-        let _ = session.SetMinUpdateInterval(TimeSpan { Duration: 10_000_000 / fps.max(1) as i64 });
 
         let cb_shared = shared.clone();
         let gpu = SendGpu(gpu.device.clone(), gpu.context.clone(), d3d.clone());
@@ -191,7 +198,11 @@ impl Capture {
         let handler = TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(move |pool, _| {
             let SendGpu(device, context, d3d) = &gpu;
             let Some(pool) = pool.as_ref() else { return Ok(()) };
-            let frame = pool.TryGetNextFrame()?;
+            let Ok(mut frame) = pool.TryGetNextFrame() else { return Ok(()) };
+            while let Ok(next) = pool.TryGetNextFrame() {
+                let _ = frame.Close();
+                frame = next;
+            }
             let content = frame.ContentSize()?;
             let mut hdr = hdr.lock().unwrap();
             {

@@ -82,14 +82,15 @@ impl VideoDecoder {
         let frame_ms = if fps > 0.0 { 1000.0 / fps } else { 1000.0 / 30.0 };
         let (backend, hardware) = match HwDecoder::open(path, w, h, src_w, src_h) {
             Ok(hw) => (Backend::Hw(Box::new(hw)), true),
-            Err(hw_err) => match SwDecoder::open(path, w, h) {
-                Ok(sw) => (Backend::Sw(sw), false),
-                Err(sw_err) => {
-                    // The software error is the user-facing one; keep the
-                    // hardware reason for diagnostics.
-                    return Err(sw_err.context(format!("hardware decoding unavailable: {hw_err:#}")));
+            Err(hw_err) => {
+                switchboard_log::log!("media: hardware video decode unavailable, using software: {hw_err:#}");
+                match SwDecoder::open(path, w, h) {
+                    Ok(sw) => (Backend::Sw(sw), false),
+                    Err(sw_err) => {
+                        return Err(sw_err.context(format!("hardware decoding unavailable: {hw_err:#}")));
+                    }
                 }
-            },
+            }
         };
         let (width, height) = match &backend {
             Backend::Hw(_) => (w, h),
@@ -202,23 +203,25 @@ impl HwDecoder {
             .find(|s| s.major == Major::Video)
             .map(|s| s.index)
             .ok_or_else(|| anyhow!("the file has no video"))?;
-        let native = unsafe {
+        let (native, stripped) = unsafe {
             reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
             reader.SetStreamSelection(stream, true)?;
             let native = reader.GetNativeMediaType(stream, 0)?;
-            // Compressed samples straight from the container.
             reader.SetCurrentMediaType(stream, None, &native)?;
-            // The decoder's copy of the type omits the frame size: given one,
-            // Microsoft's H.264 decoder commits a software frame pool for it
-            // up front (~116 MB at 2160p, never touched in DXVA mode).
-            // Without it, it sizes itself from the SPS and allocates nothing
-            // on the CPU side.
-            let t = MFCreateMediaType()?;
-            native.CopyAllItems(&t)?;
-            let _ = t.DeleteItem(&MF_MT_FRAME_SIZE);
-            t
+            let stripped = if native.GetGUID(&MF_MT_SUBTYPE).is_ok_and(|s| s == MFVideoFormat_H264) {
+                let t = MFCreateMediaType()?;
+                native.CopyAllItems(&t)?;
+                let _ = t.DeleteItem(&MF_MT_FRAME_SIZE);
+                Some(t)
+            } else {
+                None
+            };
+            (native, stripped)
         };
-        let (mft, activate) = find_decoder(&native, &manager)?;
+        let (mft, activate) = match stripped {
+            Some(ref t) => find_decoder(t, &manager).or_else(|_| find_decoder(&native, &manager))?,
+            None => find_decoder(&native, &manager)?,
+        };
         let converter = Converter::new(&device, &context, out_w, out_h)?;
         let mut d = HwDecoder {
             reader,

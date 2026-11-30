@@ -46,32 +46,37 @@ fn adjust_key(e: Option<&VideoEdits>) -> [i32; 4] {
 fn texture_image(frame: &Frame, e: Option<&VideoEdits>) -> egui::ColorImage {
     let (w, h) = (frame.width as usize, frame.height as usize);
     let (tw, th) = (w + 1, h + 1);
+    if w == 0 || h == 0 || frame.rgba.len() < w * h * 4 {
+        return egui::ColorImage::new([tw, th], vec![Color32::BLACK; tw * th]);
+    }
     let flip = e.and_then(|e| e.flip_horizontal).unwrap_or(false);
     let b = e.and_then(|e| e.brightness).unwrap_or(0.0) as f32;
     let c = e.and_then(|e| e.contrast).unwrap_or(1.0) as f32;
     let s = e.and_then(|e| e.saturation).unwrap_or(1.0) as f32;
     let adjust = b != 0.0 || c != 1.0 || s != 1.0;
-    let mut px = vec![Color32::BLACK; tw * th];
-    if w == 0 || h == 0 || frame.rgba.len() < w * h * 4 {
-        return egui::ColorImage::new([tw, th], px);
-    }
-    for (y, row) in frame.rgba.chunks_exact(w * 4).take(h).enumerate() {
-        let out = &mut px[y * tw..y * tw + w];
-        for (x, p) in row.chunks_exact(4).enumerate() {
-            let (r, g, bl) = if adjust {
+    let mut px = Vec::with_capacity(tw * th);
+    for row in frame.rgba.chunks_exact(w * 4).take(h) {
+        if !adjust && !flip {
+            px.extend(row.chunks_exact(4).map(|p| Color32::from_rgb(p[0], p[1], p[2])));
+        } else if !adjust {
+            px.extend(row.chunks_exact(4).rev().map(|p| Color32::from_rgb(p[0], p[1], p[2])));
+        } else {
+            let map = |p: &[u8]| {
                 let (r, g, bl) = (p[0] as f32 / 255.0, p[1] as f32 / 255.0, p[2] as f32 / 255.0);
                 let l = 0.2126 * r + 0.7152 * g + 0.0722 * bl;
                 let f = |v: f32| ((((l + (v - l) * s) - 0.5) * c + 0.5 + b).clamp(0.0, 1.0) * 255.0) as u8;
-                (f(r), f(g), f(bl))
-            } else {
-                (p[0], p[1], p[2])
+                Color32::from_rgb(f(r), f(g), f(bl))
             };
-            out[if flip { w - 1 - x } else { x }] = Color32::from_rgb(r, g, bl);
+            if flip {
+                px.extend(row.chunks_exact(4).rev().map(map));
+            } else {
+                px.extend(row.chunks_exact(4).map(map));
+            }
         }
-        px[y * tw + w] = px[y * tw + w - 1];
+        px.push(*px.last().unwrap());
     }
-    let (picture, spare) = px.split_at_mut(h * tw);
-    spare.copy_from_slice(&picture[(h - 1) * tw..]);
+    let last_row = (h - 1) * tw;
+    px.extend_from_within(last_row..last_row + tw);
     egui::ColorImage::new([tw, th], px)
 }
 

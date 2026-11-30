@@ -16,7 +16,10 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::CoTaskMemFree;
-use windows::Win32::System::Threading::{CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, SetWaitableTimer};
+use windows::Win32::System::Threading::{
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, GetCurrentThread, SetThreadPriority, SetWaitableTimer,
+    THREAD_PRIORITY_ABOVE_NORMAL,
+};
 use windows::core::{GUID, Interface, PCWSTR, Ref, implement};
 
 use crate::amf::{self, AMD_VENDOR_ID, AmfEncoder};
@@ -26,7 +29,7 @@ use crate::clock::{HNS_PER_SECOND, now_hns};
 use crate::gpu::Gpu;
 use crate::mf::{self, codec_bool, codec_u32, pack};
 use crate::ring::TrackRing;
-use crate::signal::{Stop, Woke, wait_any};
+use crate::signal::{Event, Stop, Woke, wait_any};
 use crate::wgc::{Capture, CaptureShared};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -105,6 +108,9 @@ pub(crate) struct VideoSetup {
 /// Runs on its own thread. Sends the encoder name (or the startup error)
 /// through `ready`, then encodes until `stop` is set.
 pub(crate) fn run(setup: VideoSetup, ready: mpsc::Sender<Result<String>>) {
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
     mf::init_thread();
     let mut state = match Pipeline::new(&setup) {
         Ok(p) => {
@@ -142,6 +148,17 @@ enum Encoder {
 
 impl Encoder {
     fn new(gpu: &Gpu, codec: VideoCodec, w: u32, h: u32, fps: u32, bitrate: u32) -> Result<Encoder> {
+        if gpu.vendor_id == AMD_VENDOR_ID {
+            match AmfEncoder::new(gpu, codec, w, h, fps, bitrate) {
+                Ok(e) => return Ok(Encoder::Amf(e)),
+                Err(amf_error) => {
+                    if amf::abandoned() {
+                        return Err(amf_error);
+                    }
+                    switchboard_log::log!("video: AMF unavailable ({amf_error:#}); trying Media Foundation");
+                }
+            }
+        }
         if mf_known_silent(gpu, codec)
             && let Ok(e) = AmfEncoder::new(gpu, codec, w, h, fps, bitrate)
         {
@@ -177,9 +194,12 @@ impl Encoder {
             anyhow!("the graphics driver's video encoder is not responding, and AMD's own encoder could not start: {e:#}")
         })?;
         switchboard_log::log!("video: {silent}; switching to {}", amf.name);
-        mf.shutdown();
         remember_mf_silent(&s.gpu, s.codec);
-        *self = Encoder::Amf(amf);
+        let old = std::mem::replace(self, Encoder::Amf(amf));
+        if let Encoder::MediaFoundation(mut mf) = old {
+            mf.stalled = true;
+            mf.shutdown();
+        }
         Ok(true)
     }
 
@@ -197,6 +217,19 @@ impl Encoder {
         }
     }
 
+    fn event_handle(&self) -> Option<HANDLE> {
+        match self {
+            Encoder::MediaFoundation(e) => Some(e.event_handle()),
+            Encoder::Amf(_) => None,
+        }
+    }
+
+    fn mark_stalled(&mut self) {
+        if let Encoder::MediaFoundation(e) = self {
+            e.stalled = true;
+        }
+    }
+
     fn pump(&mut self, sink: &mut impl FnMut(i64, bool, &[u8]) -> Result<()>) -> Result<()> {
         match self {
             Encoder::MediaFoundation(e) => e.pump(sink),
@@ -211,7 +244,7 @@ impl Encoder {
         }
     }
 
-    fn shutdown(&mut self) {
+    fn shutdown(self) {
         if let Encoder::MediaFoundation(e) = self {
             e.shutdown();
         }
@@ -290,14 +323,10 @@ impl Pipeline {
     }
 
     fn run(&mut self, s: &VideoSetup) -> Result<()> {
-        let period = HNS_PER_SECOND / s.fps as i64;
-        // Exact frame grid: frame n is at n/fps seconds (no truncation drift).
-        let at = |n: i64| s.t0 + n * HNS_PER_SECOND / s.fps as i64;
+        let period = (HNS_PER_SECOND + s.fps as i64 / 2) / s.fps as i64;
+        let at = |n: i64| s.t0 + (n * HNS_PER_SECOND + s.fps as i64 / 2) / s.fps as i64;
         let mut ring = s.ring.writer(false);
         let mut n = (now_hns() - s.t0) * s.fps as i64 / HNS_PER_SECOND + 1;
-        // Stall watchdog: an encoder that stops asking for input or stops
-        // returning output raises no error of its own, and the ring would
-        // keep its last packets forever (every save repeating old footage).
         let mut stall = Stall::new(s.stats.encoded.load(Ordering::Relaxed), now_hns());
         let mut quiet = Quiet::new(now_hns(), last_input_tick());
         let mut follower = Follower { next: 0, wait: APP_RETRY_HNS, failure: None };
@@ -305,7 +334,6 @@ impl Pipeline {
         let Pipeline { converter, encoder, timer, avcc } = self;
         let mut sink = |time: i64, key: bool, bytes: &[u8]| -> Result<()> {
             let key = packetize(s.codec, bytes, avcc, &s.params) || key;
-            // Keyframes start segments so every segment is independently decodable.
             ring.push(s.t0 + time, period, key, key, avcc)?;
             s.stats.encoded.fetch_add(1, Ordering::Relaxed);
             Ok(())
@@ -315,7 +343,27 @@ impl Pipeline {
                 bail!("the captured display is no longer available");
             }
             let target = at(n);
-            if timer.wait_until(target, &s.stop) {
+            let mut stopped = false;
+            loop {
+                encoder.pump(&mut sink)?;
+                let extra_buf;
+                let extra: &[HANDLE] = match encoder.event_handle() {
+                    Some(h) => {
+                        extra_buf = [h];
+                        &extra_buf
+                    }
+                    None => &[],
+                };
+                match timer.wait_until_or(target, &s.stop, extra) {
+                    Wait::Stop => {
+                        stopped = true;
+                        break;
+                    }
+                    Wait::Reached => break,
+                    Wait::Event => {}
+                }
+            }
+            if stopped {
                 break;
             }
             if let Some(app) = &s.app {
@@ -326,7 +374,7 @@ impl Pipeline {
                 if quiet.due(frames, last_frame, now_hns(), last_input_tick) {
                     let target = s.source.lock().unwrap().as_ref().map(Capture::target);
                     let Some(target) = target else { break };
-                    if !on_user_desktop() {
+                    if !DISPLAY_ON.load(Ordering::Relaxed) || !on_user_desktop() {
                         quiet.postpone(now_hns());
                     } else {
                         let fresh = Capture::reopen(&s.gpu, target, s.capture.clone());
@@ -365,18 +413,21 @@ impl Pipeline {
             };
             let latest_seen = latest.is_some();
             if let Some((tex, w, h, generation)) = latest {
-                if !encoder.ready() {
-                    // The encoder is behind. Poll its event queue in 1 ms
-                    // steps (cancellable by stop) until it asks for input or
-                    // the next frame is due. Normally a request is already
-                    // queued and this never runs.
+                if !encoder.ready() || !converter.has_free() {
                     s.stats.encoder_waits.fetch_add(1, Ordering::Relaxed);
                     let deadline = at(n + 1);
-                    while !encoder.ready() && now_hns() < deadline {
-                        if s.stop.sleep(1) {
+                    while (!encoder.ready() || !converter.has_free()) && now_hns() < deadline {
+                        let wait = match encoder.event_handle() {
+                            Some(h) => timer.wait_until_or(deadline, &s.stop, &[h, converter.freed_handle()]),
+                            None => timer.wait_until_or((now_hns() + 10_000).min(deadline), &s.stop, &[converter.freed_handle()]),
+                        };
+                        if wait == Wait::Stop {
                             return Ok(());
                         }
                         encoder.pump(&mut sink)?;
+                        if wait == Wait::Reached && encoder.event_handle().is_some() {
+                            break;
+                        }
                     }
                 }
                 let submitted = encoder.ready()
@@ -395,6 +446,7 @@ impl Pipeline {
                 stall = Stall::new(s.stats.encoded.load(Ordering::Relaxed), now_hns());
             }
             if stall.check(s.stats.encoded.load(Ordering::Relaxed), now_hns(), latest_seen) {
+                encoder.mark_stalled();
                 let removed = unsafe { s.gpu.device.GetDeviceRemovedReason() };
                 match removed {
                     Err(e) => bail!("the GPU reset and the video encoder stopped ({:#010x})", e.code().0),
@@ -402,12 +454,10 @@ impl Pipeline {
                 }
             }
             n += 1;
-            // If we fell behind (system stall), skip ahead on the frame grid
-            // instead of encoding a burst of late frames.
-            let behind = (now_hns() - s.t0) * s.fps as i64 / HNS_PER_SECOND + 1 - n;
-            if behind > 1 {
-                s.stats.skipped.fetch_add(behind as u64, Ordering::Relaxed);
-                n += behind;
+            let current = (now_hns() - s.t0) * s.fps as i64 / HNS_PER_SECOND;
+            if current > n + 3 {
+                s.stats.skipped.fetch_add((current - n) as u64, Ordering::Relaxed);
+                n = current;
             }
         }
         Ok(())
@@ -456,7 +506,7 @@ impl Follower {
             return;
         };
         let name = app.status.lock().unwrap_or_else(|e| e.into_inner()).name.clone();
-        match Capture::start_window(&s.gpu, window.hwnd, s.fps, s.cursor, s.capture.clone()) {
+        match Capture::start_window(&s.gpu, window.hwnd, s.cursor, s.capture.clone()) {
             Ok(capture) => {
                 if s.stop.is_set() {
                     return;
@@ -492,7 +542,7 @@ impl Follower {
 }
 
 const QUIET_REOPEN_HNS: i64 = 2 * HNS_PER_SECOND;
-const QUIET_REOPEN_MAX_HNS: i64 = 16 * HNS_PER_SECOND;
+const QUIET_REOPEN_MAX_HNS: i64 = 60 * HNS_PER_SECOND;
 const QUIET_MISSES: u32 = 3;
 const AWAY_MS: u32 = 4000;
 
@@ -688,6 +738,7 @@ unsafe impl Send for SendSample {}
 /// its last reference to the slot's tracked sample.
 struct Pool {
     free: Mutex<Vec<(usize, SendSample)>>,
+    freed: Event,
     closed: AtomicBool,
 }
 
@@ -703,11 +754,11 @@ impl IMFAsyncCallback_Impl for Returned_Impl {
         let Some(result) = result.as_ref() else { return Ok(()) };
         let sample: IMFSample = unsafe { result.GetObject()? }.cast()?;
         if self.0.closed.load(Ordering::Acquire) {
-            // The pipeline is gone: dropping the last reference frees it.
             return Ok(());
         }
         let slot = unsafe { sample.GetUINT32(&SLOT_KEY)? } as usize;
         self.0.free.lock().unwrap().push((slot, SendSample(sample)));
+        self.0.freed.set();
         Ok(())
     }
 }
@@ -727,13 +778,13 @@ struct Converter {
     returned: IMFAsyncCallback,
 }
 
-const NV12_POOL: usize = 6;
+const NV12_POOL: usize = 12;
 
 impl Converter {
     fn new(gpu: &Gpu, out_w: u32, out_h: u32, fps: u32) -> Result<Converter> {
         let vdev: ID3D11VideoDevice = gpu.device.cast().context("no D3D11 video device")?;
         let vctx: ID3D11VideoContext1 = gpu.context.cast().context("no D3D11 video context")?;
-        let pool = Arc::new(Pool { free: Mutex::new(Vec::with_capacity(NV12_POOL)), closed: AtomicBool::new(false) });
+        let pool = Arc::new(Pool { free: Mutex::new(Vec::with_capacity(NV12_POOL)), freed: Event::auto()?, closed: AtomicBool::new(false) });
         let mut targets = Vec::with_capacity(NV12_POOL);
         for i in 0..NV12_POOL {
             let desc = D3D11_TEXTURE2D_DESC {
@@ -825,6 +876,14 @@ impl Converter {
     /// Converts into a free NV12 target and returns its sample, or None when
     /// the encoder still holds every target (the frame is dropped; nothing
     /// is overwritten).
+    fn has_free(&self) -> bool {
+        !self.pool.free.lock().unwrap().is_empty()
+    }
+
+    fn freed_handle(&self) -> HANDLE {
+        self.pool.freed.handle()
+    }
+
     fn convert(&mut self, tex: &ID3D11Texture2D, w: u32, h: u32, generation: u64) -> Result<Option<IMFSample>> {
         let Some((slot, SendSample(sample))) = self.pool.free.lock().unwrap().pop() else {
             return Ok(None);
@@ -886,20 +945,50 @@ impl Drop for Converter {
 
 // ------------------------------------------------------------------ encoder
 
+struct SendAsyncResult(IMFAsyncResult);
+unsafe impl Send for SendAsyncResult {}
+
+struct ReadyEvent {
+    result: Mutex<Option<SendAsyncResult>>,
+    signal: Event,
+}
+
+#[implement(IMFAsyncCallback)]
+struct OnEncoderEvent(Arc<ReadyEvent>);
+
+impl IMFAsyncCallback_Impl for OnEncoderEvent_Impl {
+    fn GetParameters(&self, _flags: *mut u32, _queue: *mut u32) -> windows::core::Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+
+    fn Invoke(&self, result: Ref<IMFAsyncResult>) -> windows::core::Result<()> {
+        if let Some(r) = result.as_ref() {
+            *self.0.result.lock().unwrap() = Some(SendAsyncResult(r.clone()));
+            self.0.signal.set();
+        }
+        Ok(())
+    }
+}
+
 struct HwEncoder {
     transform: IMFTransform,
-    /// Kept so the hardware MFT can be shut down; dropping it is not enough.
     activate: IMFActivate,
     events: IMFMediaEventGenerator,
     _manager: IMFDXGIDeviceManager,
+    device: ID3D11Device,
+    amd: bool,
+    ready_event: Arc<ReadyEvent>,
+    callback: IMFAsyncCallback,
+    armed: bool,
     need_input: u32,
-    /// Reused output sample when the encoder does not provide its own.
     output: Option<IMFSample>,
     scratch: Vec<u8>,
     inputs: u32,
     waiting_since: Option<i64>,
     checked_at: i64,
     produced: bool,
+    failed: bool,
+    stalled: bool,
     fps: u32,
     name: String,
 }
@@ -908,6 +997,10 @@ const SILENT_ENCODER_HNS: i64 = HNS_PER_SECOND;
 
 impl HwEncoder {
     fn new(gpu: &Gpu, codec: VideoCodec, w: u32, h: u32, fps: u32, bitrate: u32) -> Result<HwEncoder> {
+        let amd = gpu.vendor_id == AMD_VENDOR_ID;
+        if amd && amf::abandoned() {
+            bail!("AMD's video encoder stopped working {} times; restart Switchboard to record again", amf::ABANDON_LIMIT);
+        }
         unsafe {
             let mut token = 0u32;
             let mut manager = None;
@@ -928,8 +1021,6 @@ impl HwEncoder {
                 codec_u32(&codec, &CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32);
                 codec_u32(&codec, &CODECAPI_AVEncCommonMeanBitRate, bitrate);
                 codec_u32(&codec, &CODECAPI_AVEncCommonMaxBitRate, bitrate / 2 * 3);
-                // One keyframe per second keeps clip starts within a second
-                // of the request and bounds segment size.
                 codec_u32(&codec, &CODECAPI_AVEncMPVGOPSize, fps);
                 codec_u32(&codec, &CODECAPI_AVEncMPVDefaultBPictureCount, 0);
                 codec_bool(&codec, &CODECAPI_AVLowLatencyMode, true);
@@ -972,11 +1063,18 @@ impl HwEncoder {
             transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0)?;
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
-            Ok(HwEncoder {
+            let ready_event = Arc::new(ReadyEvent { result: Mutex::new(None), signal: Event::auto()? });
+            let callback: IMFAsyncCallback = OnEncoderEvent(ready_event.clone()).into();
+            let mut enc = HwEncoder {
                 transform,
                 activate,
                 events,
                 _manager: manager,
+                device: gpu.device.clone(),
+                amd,
+                ready_event,
+                callback,
+                armed: false,
                 need_input: 0,
                 output,
                 scratch: Vec::new(),
@@ -984,10 +1082,30 @@ impl HwEncoder {
                 waiting_since: None,
                 checked_at: now_hns(),
                 produced: false,
+                failed: false,
+                stalled: false,
                 fps,
                 name,
-            })
+            };
+            enc.arm()?;
+            Ok(enc)
         }
+    }
+
+    fn event_handle(&self) -> HANDLE {
+        self.ready_event.signal.handle()
+    }
+
+    fn arm(&mut self) -> Result<()> {
+        if !self.armed {
+            self.armed = true;
+            if let Err(e) = unsafe { self.events.BeginGetEvent(&self.callback, None) } {
+                self.armed = false;
+                self.failed = true;
+                return Err(e.into());
+            }
+        }
+        Ok(())
     }
 
     fn silent(&mut self, now: i64) -> bool {
@@ -1003,14 +1121,24 @@ impl HwEncoder {
         self.inputs >= 2 * self.fps || self.waiting_since.is_some_and(|t| now - t > SILENT_ENCODER_HNS)
     }
 
-    /// Handles every queued encoder event without blocking.
     fn pump(&mut self, sink: &mut impl FnMut(i64, bool, &[u8]) -> Result<()>) -> Result<()> {
+        self.arm()?;
         loop {
-            let event = match unsafe { self.events.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
+            let next = self.ready_event.result.lock().unwrap().take();
+            let Some(SendAsyncResult(ar)) = next else { break };
+            self.armed = false;
+            let event = match unsafe { self.events.EndGetEvent(&ar) } {
                 Ok(e) => e,
-                Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => return Ok(()),
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    self.failed = true;
+                    return Err(e.into());
+                }
             };
+            if let Err(e) = unsafe { event.GetStatus() } {
+                self.failed = true;
+                return Err(e.into());
+            }
+            self.arm()?;
             let kind = unsafe { event.GetType()? };
             if kind == METransformNeedInput.0 as u32 {
                 self.need_input += 1;
@@ -1025,6 +1153,7 @@ impl HwEncoder {
                 sink(time, key, &self.scratch)?;
             }
         }
+        Ok(())
     }
 
     fn output(&mut self) -> Result<Option<IMFSample>> {
@@ -1051,18 +1180,22 @@ impl HwEncoder {
                 Ok(None)
             }
             Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => Ok(None),
-            Err(e) => Err(e.into()),
+            Err(e) => {
+                self.failed = true;
+                Err(e.into())
+            }
         }
     }
 
-    /// Hands a converted frame to the encoder. Our reference is dropped
-    /// here; the slot returns to the pool once the encoder releases it too.
     fn submit(&mut self, sample: IMFSample, time: i64, duration: i64, returned: &IMFAsyncCallback) -> Result<()> {
         unsafe {
             sample.SetSampleTime(time)?;
             sample.SetSampleDuration(duration)?;
             sample.cast::<IMFTrackedSample>()?.SetAllocator(returned, None)?;
-            self.transform.ProcessInput(0, &sample, 0).context("encoder ProcessInput")?;
+            if let Err(e) = self.transform.ProcessInput(0, &sample, 0) {
+                self.failed = true;
+                return Err(e).context("encoder ProcessInput");
+            }
         }
         self.inputs = self.inputs.saturating_add(1);
         self.need_input -= 1;
@@ -1072,7 +1205,29 @@ impl HwEncoder {
         Ok(())
     }
 
-    fn shutdown(&mut self) {
+    fn broken(&self) -> Option<String> {
+        if !self.amd {
+            return None;
+        }
+        if self.failed {
+            return Some("it reported an error".into());
+        }
+        if self.stalled {
+            return Some("it stopped producing frames".into());
+        }
+        if let Err(e) = unsafe { self.device.GetDeviceRemovedReason() } {
+            return Some(format!("the graphics device was lost ({:#010x})", e.code().0));
+        }
+        None
+    }
+
+    fn shutdown(self) {
+        if let Some(why) = self.broken() {
+            switchboard_log::log!("video: {} stopped working ({why}); leaving it to the driver instead of shutting it down", self.name);
+            amf::record_abandon();
+            std::mem::forget(self);
+            return;
+        }
         unsafe {
             let _ = self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
             let _ = self.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
@@ -1136,7 +1291,13 @@ fn activate_name(act: &IMFActivate, codec: VideoCodec) -> String {
 
 // ------------------------------------------------------------------- timer
 
-/// High-resolution waitable timer; also paces the cursor sampler.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wait {
+    Reached,
+    Stop,
+    Event,
+}
+
 pub(crate) struct Timer(HANDLE);
 
 impl Timer {
@@ -1148,19 +1309,35 @@ impl Timer {
         Ok(Timer(h))
     }
 
-    /// Sleeps until `target_hns`; returns true if stop was requested.
     pub(crate) fn wait_until(&self, target_hns: i64, stop: &Stop) -> bool {
+        self.wait_until_or(target_hns, stop, &[]) == Wait::Stop
+    }
+
+    fn wait_until_or(&self, target_hns: i64, stop: &Stop, extra: &[HANDLE]) -> Wait {
+        if stop.is_set() {
+            return Wait::Stop;
+        }
         let delta = target_hns - now_hns();
         if delta <= 0 {
-            return stop.is_set();
+            return Wait::Reached;
         }
         let due = -delta;
+        let mut handles = [HANDLE::default(); 4];
+        handles[0] = stop.handle();
+        handles[1] = self.0;
+        let extra_len = extra.len().min(2);
+        handles[2..2 + extra_len].copy_from_slice(&extra[..extra_len]);
         unsafe {
             if SetWaitableTimer(self.0, &due, 0, None, None, false).is_err() {
-                return stop.sleep((delta / 10_000) as u32);
+                return if stop.sleep((delta / 10_000) as u32) { Wait::Stop } else { Wait::Reached };
             }
         }
-        wait_any(&[self.0, stop.handle()], u32::MAX) == Woke::Handle(1)
+        match wait_any(&handles[..2 + extra_len], u32::MAX) {
+            Woke::Handle(0) => Wait::Stop,
+            Woke::Handle(1) => Wait::Reached,
+            Woke::Handle(_) => Wait::Event,
+            Woke::Timeout => Wait::Reached,
+        }
     }
 }
 
@@ -1187,10 +1364,7 @@ fn packetize(codec: VideoCodec, data: &[u8], out: &mut Vec<u8>, params: &Mutex<V
             (p.vps, p.sps, p.pps) = (headers.vps, headers.sps, headers.pps);
             irap
         }
-        VideoCodec::Av1 => {
-            av1_temporal_unit(data, out, &mut params.lock().unwrap().seq);
-            false
-        }
+        VideoCodec::Av1 => av1_temporal_unit(data, out, &mut params.lock().unwrap().seq),
     }
 }
 
@@ -1336,7 +1510,7 @@ mod tests {
     #[test]
     fn tracked_slots_return_only_after_the_encoder_releases_them() {
         mf::init_thread();
-        let pool = Arc::new(Pool { free: Mutex::new(Vec::new()), closed: AtomicBool::new(false) });
+        let pool = Arc::new(Pool { free: Mutex::new(Vec::new()), freed: Event::auto().unwrap(), closed: AtomicBool::new(false) });
         let returned: IMFAsyncCallback = Returned(pool.clone()).into();
         let wait_free = |n: usize| {
             let t = std::time::Instant::now();

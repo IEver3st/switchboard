@@ -64,9 +64,10 @@ Capture work: run a temporary example and check the saved MP4 with `ffprobe`; de
 
 ## Encoders
 
-- MF hardware encoders are tried first. On AMD the MF H.264 and HEVC encoders can accept frames and never emit output; after 1 s of silence the pipeline switches to AMF on the same adapter. A codec that produced zero frames is remembered per adapter for the session and recording falls back to H.264 with a note in Settings.
-- An AMF encoder that reported an error, lost its device, or held frames for over 1 s without output is not terminated. AMD's `Terminate` on a broken encoder can sleep forever or crash in `amdxx64.dll` (seen 2026-11-08). The component, its context and the frames it held are left to the driver instead (about 100 MB VRAM and 850 handles each), and the abandonment is logged. After 2 abandoned encoders, AMF refuses to start until Switchboard restarts, so the 5 s retry can't keep leaking.
-- HEVC and AV1 use 0.7x the H.264 bitrate. Sharing re-encodes them to H.264 because the stream-copy path is H.264 only.
+- On AMD adapters, direct AMF (`amfrt64.dll`) is tried first because AMD's Media Foundation encoders cap out below 120 fps at 1440p and can accept frames without emitting output; MF is tried if AMF cannot start. On non-AMD adapters, MF hardware encoders are tried first with event-driven `BeginGetEvent` pumping. If an MF encoder on AMD stays silent for 1 s, the pipeline switches to AMF on the same adapter. A codec that produced zero frames is remembered per adapter for the session and recording falls back to H.264 with a note in Settings.
+- An AMF or AMD MF encoder that reported an error, lost its device, stalled, or held frames for over 1 s without output is not terminated. AMD's `Terminate`/MFT shutdown on a broken encoder can sleep forever or crash in `amdxx64.dll` (seen 2026-11-08). The component, its context and the frames it held are left to the driver instead (about 100 MB VRAM and 850 handles each), and the abandonment is logged. After 2 abandoned encoders (shared across AMF and AMD MF), both refuse to start until Switchboard restarts, so the 5 s retry can't keep leaking.
+- HEVC and AV1 use 0.7x the H.264 bitrate. Sharing re-encodes them to H.264 because the stream-copy path is H.264 only, using `-hwaccel d3d11va -c:v av1` for AV1 inputs when hardware export is available (falling back to software decode on failure).
+- Editor hardware decoding (`crates/media`) only omits `MF_MT_FRAME_SIZE` for H.264 (avoiding Microsoft's H.264 MFT CPU frame pool) and falls back to the unstripped type; AV1 and HEVC keep `MF_MT_FRAME_SIZE` because Microsoft's AV1 Video Extension MFT rejects input types without it.
 - HDR displays: WGC delivers FP16 scRGB, which `tonemap.rs` maps to SDR using the display's SDR white level. Verified on a forced path only; no HDR display has been tested.
 
 ## FFmpeg
@@ -94,7 +95,7 @@ Recording, saving and editing never use FFmpeg. Sharing finds it in this order: 
 | `autocapture/http` | 100 ms slices | Abortable request wait | Request ends |
 | `capture/video.rs` | 1 s (`APP_CHECK`) | Waiting for the chosen app to open | App window found |
 | `capture/video.rs` | 2 to 30 s backoff | Retry a window capture that failed | Capture starts or engine stops |
-| `capture/video.rs` | 2 to 16 s backoff | Reopen a quiet display capture | Frames return or engine stops |
+| `capture/video.rs` | 2 to 60 s backoff | Reopen a quiet display capture (paused while display off or off user desktop) | Frames return or engine stops |
 | `capture/video.rs` | 4 s stall, 1 s silent encoder | Detect a frozen capture or a silent MF encoder | Engine stops |
 | `capture/wgc.rs` | 2 s, only on frame arrival | Display HDR state change | Capture stops |
 | `capture/cursor.rs` | 120 Hz, 1 s heartbeat | Cursor track samples | Cursor track off or engine stops |

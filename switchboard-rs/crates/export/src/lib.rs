@@ -235,7 +235,7 @@ pub fn plan_with_id(job: &ExportJob, encoders: &Encoders, id: &str) -> Result<Pl
         return Ok(ctx.plan(PlanKind::Copy { source }, encoders.best(), vec![], vec![]));
     }
     let encoder = encoders.best();
-    let attempt = Attempt { video_kbps: ctx.video_kbps, two_pass: false };
+    let attempt = Attempt { video_kbps: ctx.video_kbps, two_pass: false, hw_decode: encoder.is_hardware() };
     let mut steps = Vec::new();
     let mut files = Vec::new();
     for i in 0..job.project.segments.len() {
@@ -253,6 +253,7 @@ pub fn plan_with_id(job: &ExportJob, encoders: &Encoders, id: &str) -> Result<Pl
 struct Attempt {
     video_kbps: Option<u32>,
     two_pass: bool,
+    hw_decode: bool,
 }
 
 struct Ctx<'a> {
@@ -376,9 +377,13 @@ impl<'a> Ctx<'a> {
         let start = seg.trim_start_ms;
         let duration_ms = seg.duration_ms();
         let duration = graph::fixed3(duration_ms as f64 / 1000.0);
-        let mut args: Vec<String> = ["-progress", "pipe:1", "-nostats", "-hide_banner", "-loglevel", "error", "-ss"]
+        let mut args: Vec<String> = ["-progress", "pipe:1", "-nostats", "-hide_banner", "-loglevel", "error"]
             .map(String::from)
             .to_vec();
+        if attempt.hw_decode && src.video_codec.as_deref() == Some("av1") {
+            args.extend(["-hwaccel", "d3d11va", "-c:v", "av1"].map(String::from));
+        }
+        args.push("-ss".into());
         args.push(graph::fixed3(start as f64 / 1000.0));
         args.extend(["-t".into(), graph::fixed3((seg.trim_end_ms - start) as f64 / 1000.0), "-i".into(), path_arg(&src.path)]);
         let advanced = graph::has_advanced_edits(seg.edits())
@@ -823,19 +828,31 @@ impl Runner {
                 (1, true) => (0.8, 0.88),
                 _ => (0.88, 0.91),
             };
-            let a = Attempt { video_kbps, two_pass: attempt > 0 };
             let mut encoder = if attempt == 0 { encoders.best() } else { Encoder::Libx264 };
+            let mut hw_decode = encoder.is_hardware();
+            let a = Attempt { video_kbps, two_pass: attempt > 0, hw_decode };
             let mut before_ms = 0.0;
             for i in 0..job.project.segments.len() {
                 self.check()?;
                 let seg_ms = job.project.segments[i].duration_ms() as f64;
                 let span = move |f: f64| p0 + (before_ms + f * seg_ms) / total_ms * (p1 - p0) * 0.98;
-                let result = self.render_segment(&ctx, i, encoder, a, span);
+                let mut seg_a = Attempt { hw_decode, ..a };
+                let result = self.render_segment(&ctx, i, encoder, seg_a, span);
                 match result {
+                    Err(Stop::Failed(_)) if hw_decode && ctx.sources[i].video_codec.as_deref() == Some("av1") => {
+                        hw_decode = false;
+                        seg_a.hw_decode = false;
+                        match self.render_segment(&ctx, i, encoder, seg_a, span) {
+                            Err(Stop::Failed(_)) if encoder.is_hardware() => {
+                                encoder = Encoder::Libx264;
+                                self.render_segment(&ctx, i, encoder, seg_a, span)?;
+                            }
+                            r => r?,
+                        }
+                    }
                     Err(Stop::Failed(_)) if encoder.is_hardware() => {
-                        // Hardware sessions can fail mid-export; finish in software.
                         encoder = Encoder::Libx264;
-                        self.render_segment(&ctx, i, encoder, a, span)?;
+                        self.render_segment(&ctx, i, encoder, seg_a, span)?;
                     }
                     r => r?,
                 }

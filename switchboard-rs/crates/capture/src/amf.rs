@@ -32,6 +32,7 @@ const USAGE_LOW_LATENCY: i64 = 2;
 const PROFILE_HIGH: i64 = 100;
 const RATE_CONTROL_PEAK_CONSTRAINED_VBR: i64 = 2;
 const QUALITY_PRESET_BALANCED: i64 = 0;
+const QUALITY_PRESET_SPEED: i64 = 1;
 const OUTPUT_DATA_TYPE_IDR: i64 = 0;
 const PICTURE_TYPE_IDR: i64 = 2;
 const BT709: i64 = 1;
@@ -207,6 +208,7 @@ fn factory() -> Result<*mut c_void> {
 const HEVC_PROFILE_MAIN: i64 = 1;
 const HEVC_HEADERS_ON_IDR: i64 = 2;
 const HEVC_QUALITY_BALANCED: i64 = 5;
+const HEVC_QUALITY_SPEED: i64 = 10;
 const HEVC_STUDIO_RANGE: i64 = 0;
 const AV1_USAGE_LOW_LATENCY: i64 = 1;
 const AV1_PROFILE_MAIN: i64 = 1;
@@ -214,6 +216,7 @@ const AV1_ALIGNMENT_NO_RESTRICTIONS: i64 = 3;
 const AV1_LATENCY_REAL_TIME: i64 = 2;
 const AV1_HEADERS_ON_KEY_FRAMES: i64 = 2;
 const AV1_QUALITY_BALANCED: i64 = 70;
+const AV1_QUALITY_SPEED: i64 = 100;
 const AV1_FRAME_TYPE_KEY: i64 = 1;
 const AV1_OUTPUT_FRAME_TYPE_KEY: i64 = 0;
 
@@ -277,8 +280,16 @@ pub(crate) fn supports(gpu: &Gpu, codec: VideoCodec) -> bool {
 }
 
 const UNRESPONSIVE_HNS: i64 = HNS_PER_SECOND;
-const ABANDON_LIMIT: u32 = 2;
+pub(crate) const ABANDON_LIMIT: u32 = 2;
 static ABANDONED: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn abandoned() -> bool {
+    ABANDONED.load(Ordering::Relaxed) >= ABANDON_LIMIT
+}
+
+pub(crate) fn record_abandon() {
+    ABANDONED.fetch_add(1, Ordering::Relaxed);
+}
 
 pub(crate) struct AmfEncoder {
     context: *mut c_void,
@@ -299,7 +310,7 @@ impl AmfEncoder {
         if gpu.vendor_id != AMD_VENDOR_ID {
             bail!("{} is not an AMD graphics card", gpu.adapter_name);
         }
-        if ABANDONED.load(Ordering::Relaxed) >= ABANDON_LIMIT {
+        if abandoned() {
             bail!("AMD's video encoder stopped working {ABANDON_LIMIT} times; restart Switchboard to record again");
         }
         let factory = factory()?;
@@ -324,6 +335,7 @@ impl AmfEncoder {
             check((f.create_component)(factory, enc.context, enc.names.component.as_ptr(), &mut enc.component), "CreateComponent")?;
         }
         let (target, peak) = (bitrate as i64, bitrate as i64 / 2 * 3);
+        let fast = w as u64 * h as u64 * fps as u64 > 2560 * 1440 * 60;
         match codec {
             VideoCodec::H264 => {
                 enc.set(w!("Usage"), Variant::int(USAGE_LOW_LATENCY))?;
@@ -334,8 +346,11 @@ impl AmfEncoder {
                 enc.set(w!("RateControlMethod"), Variant::int(RATE_CONTROL_PEAK_CONSTRAINED_VBR))?;
                 enc.set(w!("TargetBitrate"), Variant::int(target))?;
                 enc.set(w!("PeakBitrate"), Variant::int(peak))?;
+                let _ = enc.set(w!("VBVBufferSize"), Variant::int(target));
+                let _ = enc.set(w!("FillerDataEnable"), Variant::bool(false));
+                let _ = enc.set(w!("RateControlSkipFrameEnable"), Variant::bool(false));
                 enc.set(w!("BPicturesPattern"), Variant::int(0))?;
-                let _ = enc.set(w!("QualityPreset"), Variant::int(QUALITY_PRESET_BALANCED));
+                let _ = enc.set(w!("QualityPreset"), Variant::int(if fast { QUALITY_PRESET_SPEED } else { QUALITY_PRESET_BALANCED }));
                 let _ = enc.set(w!("OutColorProfile"), Variant::int(BT709));
                 let _ = enc.set(w!("OutColorTransferChar"), Variant::int(BT709));
                 let _ = enc.set(w!("OutColorPrimaries"), Variant::int(BT709));
@@ -349,9 +364,12 @@ impl AmfEncoder {
                 enc.set(w!("HevcRateControlMethod"), Variant::int(RATE_CONTROL_PEAK_CONSTRAINED_VBR))?;
                 enc.set(w!("HevcTargetBitrate"), Variant::int(target))?;
                 enc.set(w!("HevcPeakBitrate"), Variant::int(peak))?;
+                let _ = enc.set(w!("HevcVBVBufferSize"), Variant::int(target));
+                let _ = enc.set(w!("HevcFillerDataEnable"), Variant::bool(false));
+                let _ = enc.set(w!("HevcRateControlSkipFrameEnable"), Variant::bool(false));
                 let _ = enc.set(w!("HevcGOPSize"), Variant::int(fps as i64));
                 let _ = enc.set(w!("HevcHeaderInsertionMode"), Variant::int(HEVC_HEADERS_ON_IDR));
-                let _ = enc.set(w!("HevcQualityPreset"), Variant::int(HEVC_QUALITY_BALANCED));
+                let _ = enc.set(w!("HevcQualityPreset"), Variant::int(if fast { HEVC_QUALITY_SPEED } else { HEVC_QUALITY_BALANCED }));
                 let _ = enc.set(w!("HevcOutColorProfile"), Variant::int(BT709));
                 let _ = enc.set(w!("HevcOutColorTransferChar"), Variant::int(BT709));
                 let _ = enc.set(w!("HevcOutColorPrimaries"), Variant::int(BT709));
@@ -367,9 +385,12 @@ impl AmfEncoder {
                 enc.set(w!("Av1RateControlMethod"), Variant::int(RATE_CONTROL_PEAK_CONSTRAINED_VBR))?;
                 enc.set(w!("Av1TargetBitrate"), Variant::int(target))?;
                 enc.set(w!("Av1PeakBitrate"), Variant::int(peak))?;
+                let _ = enc.set(w!("Av1VBVBufferSize"), Variant::int(target));
+                let _ = enc.set(w!("Av1FillerData"), Variant::bool(false));
+                let _ = enc.set(w!("Av1RateControlSkipFrameEnable"), Variant::bool(false));
                 let _ = enc.set(w!("Av1GOPSize"), Variant::int(fps as i64));
                 let _ = enc.set(w!("Av1HeaderInsertionMode"), Variant::int(AV1_HEADERS_ON_KEY_FRAMES));
-                let _ = enc.set(w!("Av1QualityPreset"), Variant::int(AV1_QUALITY_BALANCED));
+                let _ = enc.set(w!("Av1QualityPreset"), Variant::int(if fast { AV1_QUALITY_SPEED } else { AV1_QUALITY_BALANCED }));
                 let _ = enc.set(w!("Av1OutputColorProfile"), Variant::int(BT709));
                 let _ = enc.set(w!("Av1OutputColorTransferChar"), Variant::int(BT709));
                 let _ = enc.set(w!("Av1OutputColorPrimaries"), Variant::int(BT709));
@@ -502,7 +523,7 @@ impl Drop for AmfEncoder {
         if let Some(why) = self.broken() {
             switchboard_log::log!("video: {} stopped working ({why}); leaving it to the driver instead of shutting it down", self.name);
             std::mem::forget(std::mem::take(&mut self.held));
-            ABANDONED.fetch_add(1, Ordering::Relaxed);
+            record_abandon();
             return;
         }
         unsafe {

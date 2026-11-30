@@ -137,6 +137,15 @@ pub(crate) fn monitor_is(monitor: isize, device_name: &str) -> bool {
     found.as_bool() && utf16(&info.szDevice).eq_ignore_ascii_case(device_name)
 }
 
+pub(crate) fn resolve_monitor(id: &str, device_name: &str) -> Option<(isize, String)> {
+    let displays = list_displays().ok()?;
+    let found = (!id.is_empty())
+        .then(|| displays.iter().find(|d| d.id == id))
+        .flatten()
+        .or_else(|| displays.iter().find(|d| d.device_name.eq_ignore_ascii_case(device_name)))?;
+    Some((found.monitor, found.device_name.clone()))
+}
+
 struct Monitor {
     device: String,
     name: String,
@@ -282,11 +291,14 @@ impl Gpu {
         }
         let device = device.ok_or_else(|| anyhow!("no D3D11 device"))?;
         let context = context.ok_or_else(|| anyhow!("no D3D11 context"))?;
-        // The capture callback, video processor and encoder share the
-        // immediate context from different threads.
         let mt: ID3D11Multithread = device.cast()?;
         unsafe {
             let _ = mt.SetMultithreadProtected(true);
+        }
+        if let Ok(dxgi) = device.cast::<windows::Win32::Graphics::Dxgi::IDXGIDevice>() {
+            unsafe {
+                let _ = dxgi.SetGPUThreadPriority(7);
+            }
         }
         Ok(Gpu { device, context, luid: desc.AdapterLuid, vendor_id: desc.VendorId, adapter_name: utf16(&desc.Description) })
     }

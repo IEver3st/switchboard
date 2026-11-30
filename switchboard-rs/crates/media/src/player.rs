@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
@@ -50,6 +50,8 @@ const FORWARD_SEEK_MS: f64 = 1000.0;
 const AUDIO_START_GRACE_MS: f64 = 500.0;
 /// Extrapolation limit past the last audio clock reading.
 const AUDIO_EXTRAPOLATE_MS: f64 = 200.0;
+const CATCHUP_SEEK_MS: f64 = 1200.0;
+const LATE_FRAME_INTERVAL: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Copy)]
 struct SeekReq {
@@ -423,13 +425,12 @@ impl Drop for Player {
 struct VideoWorker {
     shared: Arc<Shared>,
     dec: VideoDecoder,
-    /// Decoded frames after the one on screen, in pts order.
     ahead: VecDeque<Arc<Frame>>,
-    /// pts of the last frame the decoder returned.
     decoded_ms: f64,
     seen_seek: u64,
-    /// Spare RGBA buffers from frames nobody else holds any more.
     pool: Vec<Vec<u8>>,
+    last_publish: Instant,
+    last_catchup_ms: f64,
 }
 
 fn video_main(
@@ -447,7 +448,16 @@ fn video_main(
         }
     };
     let hardware = dec.hardware;
-    let mut worker = VideoWorker { shared, dec, ahead: VecDeque::new(), decoded_ms: f64::NEG_INFINITY, seen_seek: 0, pool: Vec::new() };
+    let mut worker = VideoWorker {
+        shared,
+        dec,
+        ahead: VecDeque::new(),
+        decoded_ms: f64::NEG_INFINITY,
+        seen_seek: 0,
+        pool: Vec::new(),
+        last_publish: Instant::now(),
+        last_catchup_ms: f64::NEG_INFINITY,
+    };
     // First frame before reporting ready, so the UI has a picture at once.
     if let Err(e) = worker.seek_to(SeekReq { epoch: 0, ms: 0.0, exact: false }) {
         let _ = ready.send(Err(e.context("couldn't decode the first video frame")));
@@ -518,6 +528,7 @@ impl VideoWorker {
         if let Some(f) = newest {
             self.publish(f);
         }
+        let rate = self.shared.lock().rate;
         while self.ahead.len() < AHEAD && !self.dec.eof {
             if self.seek_pending() {
                 return Ok(Duration::ZERO);
@@ -525,8 +536,18 @@ impl VideoWorker {
             let Some(d) = self.dec.next()? else { break };
             self.decoded_ms = d.pts_ms;
             let pos = self.shared.position_ms();
-            // Late (decode slower than playback): skip the readback entirely.
             if d.pts_ms + d.duration_ms <= pos {
+                let gap = CATCHUP_SEEK_MS * rate.max(1.0);
+                if pos - d.pts_ms > gap && pos - self.last_catchup_ms >= gap {
+                    self.last_catchup_ms = pos;
+                    self.dec.seek(pos)?;
+                    continue;
+                }
+                if self.last_publish.elapsed() < LATE_FRAME_INTERVAL {
+                    continue;
+                }
+                let frame = Arc::new(self.dec.render(&d, self.pool.pop())?);
+                self.publish(frame);
                 continue;
             }
             let frame = Arc::new(self.dec.render(&d, self.pool.pop())?);
@@ -536,7 +557,6 @@ impl VideoWorker {
                 self.ahead.push_back(frame);
             }
         }
-        let rate = self.shared.lock().rate;
         let pos = self.shared.position_ms();
         Ok(match self.ahead.front() {
             Some(f) => Duration::from_secs_f64(((f.source_ms - pos) / rate).clamp(1.0, 50.0) / 1000.0),
@@ -577,6 +597,7 @@ impl VideoWorker {
     }
 
     fn seek_to(&mut self, req: SeekReq) -> Result<()> {
+        self.last_catchup_ms = f64::NEG_INFINITY;
         let target = req.ms;
         if req.exact {
             // Already queued? (A later queued frame proves frame i covers the target.)
@@ -650,6 +671,7 @@ impl VideoWorker {
     }
 
     fn publish(&mut self, f: Arc<Frame>) {
+        self.last_publish = Instant::now();
         let old = self.shared.frame.lock().unwrap_or_else(|e| e.into_inner()).replace(f);
         if let Some(old) = old {
             self.recycle(old);

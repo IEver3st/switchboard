@@ -34,10 +34,11 @@ fn texture(device: &ID3D11Device, w: u32, h: u32, staging: bool) -> Result<ID3D1
 
 /// The newest frame fitted (letterboxed) into `out_w` x `out_h`, as RGBA.
 pub(crate) fn snapshot_rgba(shared: &CaptureShared, out_w: u32, out_h: u32) -> Result<Vec<u8>> {
-    // Hold the lock for the blit: the capture callback copies into this texture.
-    let latest = shared.latest.lock().unwrap();
-    let src = latest.texture.clone().ok_or_else(|| anyhow!("no frame captured yet"))?;
-    let (w, h) = (latest.width, latest.height);
+    let (src, w, h) = {
+        let latest = shared.latest.lock().unwrap();
+        let src = latest.texture.clone().ok_or_else(|| anyhow!("no frame captured yet"))?;
+        (src, latest.width, latest.height)
+    };
     let device = unsafe { src.GetDevice()? };
     let context = unsafe { device.GetImmediateContext()? };
     let vdev: ID3D11VideoDevice = device.cast().context("no D3D11 video device")?;
@@ -81,19 +82,23 @@ pub(crate) fn snapshot_rgba(shared: &CaptureShared, out_w: u32, out_h: u32) -> R
         ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
         Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPOV { MipSlice: 0 } },
     };
-    let mut input = None;
     let mut output = None;
     unsafe {
-        vdev.CreateVideoProcessorInputView(&src, &en, &in_desc, Some(&mut input))?;
         vdev.CreateVideoProcessorOutputView(&target, &en, &out_desc, Some(&mut output))?;
     }
     let output = output.ok_or_else(|| anyhow!("no output view"))?;
-    let streams = [D3D11_VIDEO_PROCESSOR_STREAM { Enable: true.into(), pInputSurface: ManuallyDrop::new(input), ..Default::default() }];
-    let result = unsafe { vctx.VideoProcessorBlt(&vp, &output, 0, &streams) };
-    let [stream] = streams;
-    drop(ManuallyDrop::into_inner(stream.pInputSurface));
-    result.context("VideoProcessorBlt")?;
-    drop(latest);
+    let mut input = None;
+    unsafe {
+        vdev.CreateVideoProcessorInputView(&src, &en, &in_desc, Some(&mut input))?;
+    }
+    {
+        let _latest = shared.latest.lock().unwrap();
+        let streams = [D3D11_VIDEO_PROCESSOR_STREAM { Enable: true.into(), pInputSurface: ManuallyDrop::new(input), ..Default::default() }];
+        let result = unsafe { vctx.VideoProcessorBlt(&vp, &output, 0, &streams) };
+        let [stream] = streams;
+        drop(ManuallyDrop::into_inner(stream.pInputSurface));
+        result.context("VideoProcessorBlt")?;
+    }
 
     let staging = texture(&device, out_w, out_h, true)?;
     let mut rgba = vec![0u8; (out_w * out_h * 4) as usize];
