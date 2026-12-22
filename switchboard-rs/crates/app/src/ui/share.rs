@@ -16,7 +16,7 @@ use switchboard_project::{Project, montage_size_choices, uuid};
 
 use super::App;
 use crate::protocol::{FfmpegState, Request};
-use super::library::{Thumb, bytes_label};
+use super::library::{Thumb, bytes_label, duration_label};
 use super::theme::*;
 use super::widgets::{Kind, button, icon, icon_button};
 use crate::shell;
@@ -39,6 +39,7 @@ enum Phase {
 
 pub(super) struct Share {
     project: Project,
+    sizes: Vec<(SizeTarget, String, String)>,
     choice: Choice,
     custom_mb: String,
     phase: Phase,
@@ -67,13 +68,32 @@ const CLIP_SIZES: [(SizeTarget, &str, &str); 4] = [
     (SizeTarget::Megabytes(50), "50 MB", "Sharpest with a size limit"),
     (SizeTarget::Original, "Original", "Full quality, no size limit"),
 ];
+const LONG_CLIP_MS: i64 = 5 * 60_000;
+
+fn clip_sizes(duration_ms: i64, source_bytes: u64) -> Vec<(SizeTarget, String, String)> {
+    if duration_ms <= LONG_CLIP_MS {
+        return CLIP_SIZES.iter().map(|(t, label, desc)| (*t, label.to_string(), desc.to_string())).collect();
+    }
+    let [small, medium, large] = montage_size_choices(duration_ms);
+    let sized = |mb: u64, desc: &str| {
+        let label = if mb >= 1000 { format!("{:.1} GB", mb as f64 / 1000.0) } else { format!("{mb} MB") };
+        (SizeTarget::Megabytes(mb), label, desc.to_string())
+    };
+    [(small, "Smallest that stays watchable"), (medium, "Sharper, for uploading"), (large, "Sharpest with a size limit")]
+        .into_iter()
+        .filter(|(mb, _)| source_bytes == 0 || mb << 20 < source_bytes)
+        .map(|(mb, desc)| sized(mb, desc))
+        .chain([(SizeTarget::Original, "Original".into(), "Full quality, no size limit".into())])
+        .collect()
+}
 const CLIP_DEFAULT: SizeTarget = SizeTarget::Megabytes(10);
 
 impl Share {
-    pub fn new(project: Project) -> Share {
+    pub fn new(project: Project, source_bytes: u64) -> Share {
         let montage = !project.is_clip_edit();
         Share {
             choice: if montage { Choice::Size(SizeTarget::Original) } else { Choice::Size(SizeTarget::Megabytes(10)) },
+            sizes: clip_sizes(project.duration_ms, source_bytes),
             project,
             custom_mb: "100".into(),
             phase: Phase::Choose,
@@ -158,12 +178,21 @@ impl App {
     }
 
     pub(super) fn open_share_project(&mut self, project: Project) {
-        let share = Share::new(project);
+        let source_bytes = project
+            .segments
+            .iter()
+            .filter_map(|s| {
+                let whole = self.lib.find(&s.clip_id)?.bytes as f64;
+                Some((whole * s.duration_ms() as f64 / s.source_duration_ms.max(1) as f64) as u64)
+            })
+            .sum();
+        let share = Share::new(project, source_bytes);
         let clip = share.project.is_clip_edit();
+        let long = share.project.duration_ms > LONG_CLIP_MS;
         let out = clip_share_path(&share, CLIP_DEFAULT);
         self.share = Some(share);
         // A clip starts compressing to the default size straight away.
-        if clip {
+        if clip && !long {
             self.start_export(out, CLIP_DEFAULT);
         }
     }
@@ -227,9 +256,17 @@ impl App {
                     }
                 }
             }
-            let job = ExportJob { project, sources, music_path: music.filter(|p| p.is_file()), target, output };
+            let long = project.is_clip_edit() && project.duration_ms > LONG_CLIP_MS;
+            let job = ExportJob { project, sources, music_path: music.filter(|p| p.is_file()), target, fit_within: None, output };
+            let encodes = switchboard_export::needs_encoder(&job);
+            if long && !encodes && let Some(path) = files.into_values().next() {
+                let bytes = std::fs::metadata(&path).map_or(0, |m| m.len());
+                progress.lock().unwrap().push(Progress::Done { path, bytes });
+                ctx.request_repaint();
+                return;
+            }
             // A plain copy never encodes, so skip the encoder test for it.
-            let encoders = if switchboard_export::needs_encoder(&job) {
+            let encoders = if encodes {
                 switchboard_export::detect_encoders(&ffmpeg)
             } else {
                 switchboard_export::Encoders::default()
@@ -543,12 +580,6 @@ fn clip_share_path(share: &Share, target: SizeTarget) -> PathBuf {
     share_path(&uuid(), &share.project.name, &export_suffix(&share.project, target))
 }
 
-/// "0:59" for the preview's length badge.
-fn clock(ms: i64) -> String {
-    let s = (ms.max(0) + 500) / 1000;
-    format!("{}:{:02}", s / 60, s % 60)
-}
-
 /// The clip share dialog: the preview (progress while compressing, the drag
 /// source once ready), a status line with file actions, and the size row.
 #[allow(clippy::too_many_arguments)]
@@ -617,7 +648,13 @@ fn clip_share_body(
                 p.rect_filled(fill, CornerRadius::same(3), ACCENT);
             }
         }
-        Phase::Choose | Phase::Running => {
+        Phase::Choose => {
+            let c = rect.center();
+            let title = format!("{} long", duration_label(duration as f64 / 1000.0));
+            p.text(c - vec2(0.0, 14.0), Align2::CENTER_CENTER, title, font_strong(18.0), TEXT);
+            p.text(c + vec2(0.0, 12.0), Align2::CENTER_CENTER, "Pick a size below to start", font(13.0), TEXT_SECONDARY);
+        }
+        Phase::Running => {
             let c = rect.center();
             let (title, detail) = match share.stage {
                 "Compressing" => ("Compressing your clip", format!("{:.0}% complete", share.fraction.clamp(0.0, 1.0) * 100.0)),
@@ -636,7 +673,7 @@ fn clip_share_body(
             }
         }
         Phase::Done { .. } => {
-            let g = p.layout_no_wrap(clock(duration), font_strong(12.0), TEXT);
+            let g = p.layout_no_wrap(duration_label(duration as f64 / 1000.0), font_strong(12.0), TEXT);
             let pill = Align2::RIGHT_TOP.anchor_size(rect.right_top() + vec2(-12.0, 12.0), g.size() + vec2(18.0, 10.0));
             p.rect_filled(pill, CornerRadius::same(R_CONTROL), Color32::from_black_alpha(170));
             p.galley(pill.center() - g.size() / 2.0, g, TEXT);
@@ -703,9 +740,12 @@ fn clip_share_body(
                     *start = Some((clip_share_path(share, t), t));
                 }
             }
+            (Phase::Choose, _) => {
+                ui.label(RichText::new("Only want part of it? Trim it in the editor, then share from there.").font(font(12.5)).color(TEXT_DESCRIPTION));
+            }
             _ => {
                 let what = match share.target {
-                    Some(SizeTarget::Megabytes(mb)) => format!("Fitting it into {mb} MB."),
+                    Some(SizeTarget::Megabytes(mb)) => format!("Fitting it into {}.", share.sizes.iter().find(|s| s.0 == SizeTarget::Megabytes(mb)).map_or_else(|| format!("{mb} MB"), |s| s.1.clone())),
                     _ => "Exporting at full quality.".to_string(),
                 };
                 ui.label(RichText::new(format!("{what} The copy clears when Switchboard closes.")).font(font(12.5)).color(TEXT_DESCRIPTION));
@@ -717,8 +757,9 @@ fn clip_share_body(
     // Sizes: four equal slots in one row.
     let (row, _) = ui.allocate_exact_size(vec2(PREVIEW_W, 38.0), Sense::hover());
     ui.painter().rect_filled(row, CornerRadius::same(R_OVERLAY), SURFACE_2);
-    let w = (row.width() - 4.0) / CLIP_SIZES.len() as f32;
-    for (k, (target, label, desc)) in CLIP_SIZES.iter().enumerate() {
+    let sizes = share.sizes.clone();
+    let w = (row.width() - 4.0) / sizes.len() as f32;
+    for (k, (target, label, desc)) in sizes.iter().enumerate() {
         let slot = Rect::from_min_size(pos2(row.left() + 2.0 + w * k as f32, row.top() + 2.0), vec2(w, row.height() - 4.0));
         let resp = ui.interact(slot, ui.id().with(("share-size", k)), Sense::click());
         let selected = share.target == Some(*target);
@@ -734,9 +775,9 @@ fn clip_share_body(
         let p = ui.painter();
         p.rect_filled(slot, CornerRadius::same(R_CONTROL + 2), fill);
         let fg = if selected || resp.hovered() { TEXT } else { TEXT_DESCRIPTION };
-        p.text(slot.center(), Align2::CENTER_CENTER, *label, if selected { font_strong(13.0) } else { font(13.0) }, fg);
+        p.text(slot.center(), Align2::CENTER_CENTER, label, if selected { font_strong(13.0) } else { font(13.0) }, fg);
         super::widgets::focus_ring(ui, &resp, R_CONTROL + 2);
-        if resp.on_hover_text(*desc).clicked() && !selected {
+        if resp.on_hover_text(desc).clicked() && !selected {
             share.choice = Choice::Size(*target);
             match share.ready.iter().find(|r| r.0 == *target).cloned() {
                 // Already made: switch back instantly.

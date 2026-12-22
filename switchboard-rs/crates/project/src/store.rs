@@ -1,6 +1,7 @@
 //! Drafts and imported music, persisted as one manifest written atomically.
 //! Unkept drafts expire `DRAFT_RETENTION_MS` after their last save.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -23,6 +24,16 @@ struct Manifest {
 pub struct Store {
     dir: PathBuf,
     manifest: Manifest,
+}
+
+pub fn clips_in_use(dir: &Path) -> Result<BTreeSet<String>> {
+    let bytes = match std::fs::read(dir.join("manifest.json")) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let manifest: Manifest = serde_json::from_slice(&bytes)?;
+    Ok(manifest.drafts.into_iter().flat_map(|p| p.source_clip_id.into_iter().chain(p.segments.into_iter().map(|s| s.clip_id))).collect())
 }
 
 impl Store {

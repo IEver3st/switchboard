@@ -180,6 +180,7 @@ fn main() -> Result<()> {
         sources: sources.clone(),
         music_path: None,
         target,
+        fit_within: None,
         output: out.join(name),
     };
 
@@ -222,6 +223,7 @@ fn main() -> Result<()> {
     let o_at = |kind, x| Overlay { id: "o".into(), kind, start_ms: 0, end_ms: 12_000, x, y: 0.1, width: 0.3, height: 0.3, content: None, size: None };
     p.segments[0].video_edits = Some(VideoEdits {
         framing: Some(Framing {
+            facecam: None,
             mode: FramingMode::Fill,
             background: FramingBackground::Black,
             keyframes: vec![
@@ -289,6 +291,7 @@ fn main() -> Result<()> {
         sources: vec![np.source.clone()],
         music_path: None,
         target: SizeTarget::Megabytes(1),
+        fit_within: None,
         output: out.join("noise-1mb.mp4"),
     };
     let planned = plan(&nj, &encoders)?;

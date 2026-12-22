@@ -1,8 +1,8 @@
 //! Waveform loading for the editor: one worker thread and one queue, so a
 //! long montage decodes its clips one at a time instead of starting a
 //! thread per clip. The selected segment's clip goes first. Jobs for clips
-//! that leave the project are dropped, and the queue closes with the editor
-//! (a clip already decoding finishes, its result is discarded).
+//! that leave the project are dropped, and closing the editor cancels the
+//! clip being decoded and closes the queue.
 //!
 //! Decoding stays in the window process: measured on a 4K recorder clip,
 //! audio-only Media Foundation decode leaves ~3 MB behind (video decode
@@ -10,12 +10,13 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 
 use switchboard_project::Project;
 
-/// Peak buckets per track.
-const BUCKETS: usize = 1200;
+const BUCKETS_PER_SECOND: f64 = 16.0;
+const BUCKETS: (usize, usize) = (1200, 400_000);
 
 #[derive(Default)]
 struct Queue {
@@ -27,6 +28,7 @@ struct Queue {
 struct Shared {
     queue: Mutex<Queue>,
     wake: Condvar,
+    cancel: AtomicBool,
 }
 
 type Waveform = Vec<Vec<f32>>;
@@ -105,7 +107,7 @@ impl Waves {
                 };
                 let (id, path) = job;
                 // A clip that can't be read keeps an empty waveform.
-                let w = switchboard_media::waveforms(&path, BUCKETS).unwrap_or_default();
+                let w = switchboard_media::detailed_waveforms(&path, BUCKETS_PER_SECOND, BUCKETS, &shared.cancel).unwrap_or_default();
                 if shared.queue.lock().unwrap().closed || tx.send((id, w)).is_err() {
                     return;
                 }
@@ -120,6 +122,7 @@ impl Drop for Waves {
     fn drop(&mut self) {
         let mut q = self.shared.queue.lock().unwrap();
         q.closed = true;
+        self.shared.cancel.store(true, Ordering::Relaxed);
         q.jobs.clear();
         drop(q);
         self.shared.wake.notify_all();

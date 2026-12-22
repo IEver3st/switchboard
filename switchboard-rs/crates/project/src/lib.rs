@@ -6,11 +6,13 @@
 //! All times are milliseconds. Edit times stay in source coordinates so trims,
 //! splits and speed changes keep titles, overlays and keyframes in place.
 
+mod captions;
 pub mod store;
 mod timing;
 
 use serde::{Deserialize, Serialize};
 
+pub use captions::*;
 pub use timing::*;
 
 pub const SCHEMA_VERSION: u32 = 2;
@@ -98,6 +100,41 @@ pub struct Framing {
     pub mode: FramingMode,
     pub background: FramingBackground,
     pub keyframes: Vec<FramingKeyframe>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facecam: Option<Facecam>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Facecam {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub share: f64,
+}
+
+impl Default for Facecam {
+    fn default() -> Self {
+        Facecam { x: 0.0, y: 0.72, width: 0.24, height: 0.28, share: 0.35 }
+    }
+}
+
+impl Facecam {
+    fn sanitize(&mut self) {
+        self.width = self.width.clamp(0.05, 1.0);
+        self.height = self.height.clamp(0.05, 1.0);
+        self.x = self.x.clamp(0.0, 1.0 - self.width);
+        self.y = self.y.clamp(0.0, 1.0 - self.height);
+        self.share = self.share.clamp(0.2, 0.6);
+    }
+
+    pub fn crop(&self, source: (f64, f64), canvas: (f64, f64)) -> (f64, f64, f64, f64) {
+        let (w, h) = (self.width * source.0, self.height * source.1);
+        let ratio = canvas.0 / (canvas.1 * self.share);
+        let (cw, ch) = if w / h > ratio { (h * ratio, h) } else { (w, w / ratio) };
+        (self.x * source.0 + (w - cw) / 2.0, self.y * source.1 + (h - ch) / 2.0, cw, ch)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -230,6 +267,8 @@ pub struct VideoEdits {
     pub framing: Option<Framing>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overlays: Vec<Overlay>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captions: Option<Captions>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub speed_points: Vec<SpeedPoint>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -248,9 +287,42 @@ impl VideoEdits {
             && self.text.as_ref().is_none_or(|t| t.content.is_empty())
             && self.framing.is_none()
             && self.overlays.is_empty()
+            && self.captions.as_ref().is_none_or(|c| c.lines.is_empty())
             && self.speed_points.is_empty()
             && self.freezes.is_empty()
             && self.audio_automation.is_empty()
+    }
+
+    pub fn shift(&mut self, delta_ms: i64) {
+        if let Some(t) = &mut self.text {
+            t.start_ms += delta_ms;
+            t.end_ms += delta_ms;
+        }
+        for k in self.framing.iter_mut().flat_map(|f| &mut f.keyframes) {
+            k.time_ms += delta_ms;
+        }
+        for o in &mut self.overlays {
+            o.start_ms += delta_ms;
+            o.end_ms += delta_ms;
+        }
+        if let Some(c) = &mut self.captions {
+            c.shift(delta_ms);
+        }
+        for p in &mut self.speed_points {
+            p.time_ms += delta_ms;
+        }
+        for f in &mut self.freezes {
+            f.time_ms += delta_ms;
+        }
+        for a in &mut self.audio_automation {
+            for p in &mut a.points {
+                p.time_ms += delta_ms;
+            }
+            for m in &mut a.mutes {
+                m.start_ms += delta_ms;
+                m.end_ms += delta_ms;
+            }
+        }
     }
 
     pub fn automation(&self, track: usize) -> Option<&AudioAutomation> {
@@ -303,6 +375,20 @@ impl Segment {
             audio_track_levels: levels,
             audio_track_trims: None,
             video_edits: None,
+        }
+    }
+
+    pub fn moved_to(&mut self, clip_id: &str, origin_ms: i64, duration_ms: i64) {
+        self.clip_id = clip_id.to_string();
+        self.source_duration_ms = duration_ms.max(MIN_SEGMENT_MS);
+        self.trim_start_ms = (self.trim_start_ms - origin_ms).clamp(0, self.source_duration_ms - MIN_SEGMENT_MS);
+        self.trim_end_ms = (self.trim_end_ms - origin_ms).clamp(self.trim_start_ms + MIN_SEGMENT_MS, self.source_duration_ms);
+        for t in self.audio_track_trims.iter_mut().flatten().flatten() {
+            t.start_ms = (t.start_ms - origin_ms).max(0);
+            t.end_ms = (t.end_ms - origin_ms).max(0);
+        }
+        if let Some(e) = &mut self.video_edits {
+            e.shift(-origin_ms);
         }
     }
 
@@ -590,6 +676,12 @@ fn sanitize_edits(e: &mut VideoEdits) {
         }
         f.keyframes.sort_by_key(|k| k.time_ms);
         f.keyframes.dedup_by_key(|k| k.time_ms);
+        if let Some(c) = &mut f.facecam {
+            c.sanitize();
+        }
+    }
+    if let Some(c) = &mut e.captions {
+        c.sanitize();
     }
     e.overlays.truncate(32);
     for o in &mut e.overlays {

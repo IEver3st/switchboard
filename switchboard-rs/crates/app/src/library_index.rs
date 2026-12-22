@@ -41,6 +41,8 @@ pub struct ClipMeta {
     pub game: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub events: Vec<EventMarker>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub session: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

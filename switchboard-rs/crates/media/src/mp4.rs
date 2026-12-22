@@ -15,6 +15,7 @@ use anyhow::{Context, Result, bail};
 
 /// Leading sample sizes kept per track.
 pub const FINGERPRINT: usize = 24;
+const LARGEST_AAC_PACKET: u32 = 1 << 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -79,6 +80,133 @@ impl Movie {
 
 /// Reads and parses the `moov` box of an MP4/MOV file.
 pub fn parse_file(path: &Path) -> Result<Movie> {
+    parse_moov(&read_moov(path)?)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Packet {
+    pub offset: u64,
+    pub size: u32,
+    pub time: i64,
+}
+
+pub struct AacTrack {
+    pub config: Vec<u8>,
+    pub rate: u32,
+    pub channels: u32,
+    pub start_frames: i64,
+    pub packets: Vec<Packet>,
+}
+
+pub fn aac_tracks(path: &Path) -> Result<(Movie, Vec<AacTrack>)> {
+    let moov = read_moov(path)?;
+    let movie = parse_moov(&moov)?;
+    let tracks = boxes(&moov)
+        .filter(|(kind, _)| kind == b"trak")
+        .filter(|(_, trak)| parse_trak(trak, movie.timescale).is_some_and(|t| t.kind == Kind::Audio))
+        .map(|(_, trak)| aac_track(trak, movie.timescale).context("this audio needs the general reader"))
+        .collect::<Result<Vec<_>>>()?;
+    Ok((movie, tracks))
+}
+
+fn aac_track(trak: &[u8], movie_timescale: u32) -> Option<AacTrack> {
+    let track = parse_trak(trak, movie_timescale)?;
+    let stbl = child(child(child(trak, b"mdia")?, b"minf")?, b"stbl")?;
+    let (kind, entry) = boxes(child(stbl, b"stsd")?.get(8..)?).next()?;
+    if &kind != b"mp4a" || entry.get(8..10)? != [0, 0] {
+        return None;
+    }
+    let channels = u16::from_be_bytes(entry.get(16..18)?.try_into().ok()?) as u32;
+    let rate = u16::from_be_bytes(entry.get(24..26)?.try_into().ok()?) as u32;
+    if rate == 0 || rate != track.timescale || !(1..=2).contains(&channels) {
+        return None;
+    }
+    let config = decoder_config(child(entry.get(28..)?, b"esds")?.get(4..)?)?;
+    if config.first()? >> 3 != 2 {
+        return None;
+    }
+
+    let mut sizes = Cursor::new(child(stbl, b"stsz")?);
+    sizes.skip(4)?;
+    if sizes.u32()? != 0 {
+        return None;
+    }
+    let count = sizes.u32()? as usize;
+    let wide = child(stbl, b"co64");
+    let mut chunks = Cursor::new(wide.or_else(|| child(stbl, b"stco"))?);
+    chunks.skip(4)?;
+    let chunk_count = chunks.u32()?;
+    let mut runs = Cursor::new(child(stbl, b"stsc")?);
+    runs.skip(4)?;
+    let mut runs_left = runs.u32()?;
+    let mut run_entry = |c: &mut Cursor| -> Option<(u32, u32)> {
+        runs_left = runs_left.checked_sub(1)?;
+        let entry = (c.u32()?, c.u32()?);
+        c.skip(4)?;
+        Some(entry)
+    };
+    let mut times = Cursor::new(child(stbl, b"stts")?);
+    times.skip(8)?;
+    let (mut same, mut step) = (0u32, 0u32);
+
+    let mut packets = Vec::with_capacity(count.min(child(stbl, b"stsz")?.len() / 4 + 1));
+    let mut current = run_entry(&mut runs)?;
+    let mut next = run_entry(&mut runs);
+    let mut time = 0i64;
+    for chunk in 1..=chunk_count {
+        if let Some(n) = next.filter(|n| n.0 <= chunk) {
+            current = n;
+            next = run_entry(&mut runs);
+        }
+        let mut offset = if wide.is_some() { chunks.u64()? } else { chunks.u32()? as u64 };
+        for _ in 0..current.1 {
+            if packets.len() == count {
+                break;
+            }
+            let size = sizes.u32().filter(|s| *s <= LARGEST_AAC_PACKET)?;
+            while same == 0 {
+                (same, step) = (times.u32()?, times.u32()?);
+            }
+            same -= 1;
+            packets.push(Packet { offset, size, time });
+            offset += size as u64;
+            time += step as i64;
+        }
+    }
+    let start_frames = (track.edit_offset_ms * rate as f64 / 1000.0).round() as i64;
+    (packets.len() == count && count > 0).then_some(AacTrack { config, rate, channels, start_frames, packets })
+}
+
+fn decoder_config(mut d: &[u8]) -> Option<Vec<u8>> {
+    loop {
+        let tag = *d.first()?;
+        let mut len = 0usize;
+        let mut used = 1;
+        loop {
+            let b = *d.get(used)?;
+            used += 1;
+            len = len << 7 | (b & 0x7f) as usize;
+            if b & 0x80 == 0 || used == 5 {
+                break;
+            }
+        }
+        let body = d.get(used..)?;
+        d = match tag {
+            3 => {
+                let flags = *body.get(2)?;
+                if flags & 0xe0 != 0 {
+                    return None;
+                }
+                body.get(3..)?
+            }
+            4 => body.get(13..)?,
+            5 => return body.get(..len).map(<[u8]>::to_vec),
+            _ => body.get(len..)?,
+        };
+    }
+}
+
+fn read_moov(path: &Path) -> Result<Vec<u8>> {
     let mut f = File::open(path).with_context(|| format!("can't open {}", path.display()))?;
     let len = f.metadata()?.len();
     let mut pos = 0u64;
@@ -106,7 +234,7 @@ pub fn parse_file(path: &Path) -> Result<Movie> {
             }
             let mut buf = vec![0u8; body as usize];
             f.read_exact(&mut buf)?;
-            return parse_moov(&buf);
+            return Ok(buf);
         }
         if pos == 0 && &kind != b"ftyp" && &kind != b"free" && &kind != b"skip" && &kind != b"wide" && &kind != b"mdat" {
             bail!("not an MP4 file");

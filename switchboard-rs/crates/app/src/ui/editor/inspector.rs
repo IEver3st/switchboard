@@ -9,13 +9,13 @@ use switchboard_project::{
 };
 
 use super::timeline::{role_color, role_label};
-use super::{Editor, Tab};
+use super::{Editor, Tab, precise};
 use crate::ui::App;
 use crate::ui::library::{bytes_label, duration_label};
 use crate::ui::theme::*;
 use crate::ui::widgets::{self, Kind, button, icon, icon_button, segmented, toggle};
 
-fn heading(ui: &mut Ui, text: &str, right: &str) {
+pub(super) fn heading(ui: &mut Ui, text: &str, right: &str) {
     ui.add_space(14.0);
     ui.horizontal(|ui| {
         ui.label(RichText::new(text).font(font_strong(13.0)).color(TEXT));
@@ -43,17 +43,14 @@ fn seconds(ui: &mut Ui, value: &mut f64, range: std::ops::RangeInclusive<f64>) -
 
 fn parse_time(text: &str) -> Option<f64> {
     let t = text.trim().trim_end_matches('s').trim();
-    match t.split_once(':') {
-        Some((m, s)) => Some(m.trim().parse::<f64>().ok()? * 60.0 + s.trim().parse::<f64>().ok()?),
-        None => t.parse().ok(),
-    }
+    t.split(':').try_fold(0.0, |total, part| Some(total * 60.0 + part.trim().parse::<f64>().ok()?))
 }
 
 fn pct(v: f32) -> String {
     format!("{:.0}%", v * 100.0)
 }
 
-fn note(ui: &mut Ui, text: &str) {
+pub(super) fn note(ui: &mut Ui, text: &str) {
     ui.add(egui::Label::new(RichText::new(text).font(font(11.5)).color(TEXT_MUTED)).wrap());
 }
 
@@ -70,7 +67,12 @@ impl App {
             ui.add(egui::Label::new(RichText::new(seg_name).font(font_strong(13.5)).color(TEXT)).truncate()).on_hover_text(file);
             ui.add_space(10.0);
         }
-        let mut tabs = vec![(Tab::Edit, "Edit"), (Tab::Audio, "Audio")];
+        let mut tabs = vec![(Tab::Edit, "Edit"), (Tab::Audio, "Audio"), (Tab::Captions, "Captions")];
+        if ed.has_moments() {
+            tabs.insert(0, (Tab::Moments, "Moments"));
+        } else if ed.tab == Tab::Moments {
+            ed.tab = Tab::Audio;
+        }
         if montage {
             tabs.push((Tab::Music, "Music"));
         }
@@ -86,7 +88,9 @@ impl App {
             match ed.tab {
                 Tab::Edit => edit_tab(ui, ed),
                 Tab::Audio => audio_tab(ui, ed),
+                Tab::Captions => self.captions_tab(ui, ed),
                 Tab::Music => self.music_tab(ui, ed),
+                Tab::Moments => self.moments_tab(ui, ed),
             }
             ui.add_space(20.0);
         });
@@ -240,8 +244,8 @@ fn audio_tab(ui: &mut Ui, ed: &mut Editor) {
         if selected {
             p.rect_filled(row, CornerRadius::same(R_CONTROL), INTERACTIVE);
         }
-        p.rect_filled(egui::Rect::from_min_size(row.min + vec2(2.0, 5.0), vec2(3.0, 16.0)), CornerRadius::same(1), color);
-        p.text(row.left_center() + vec2(12.0, 0.0), egui::Align2::LEFT_CENTER, &name, font(12.5), TEXT);
+        p.circle_filled(row.left_center() + vec2(12.0, 0.0), 4.0, color);
+        p.text(row.left_center() + vec2(24.0, 0.0), egui::Align2::LEFT_CENTER, &name, font(12.5), TEXT);
         p.text(row.right_center() - vec2(30.0, 0.0), egui::Align2::RIGHT_CENTER, format!("{pct}%"), font(11.5), TEXT_DESCRIPTION);
         let mute_r = egui::Rect::from_center_size(row.right_center() - vec2(12.0, 0.0), vec2(22.0, 22.0));
         let mute = ui.interact(mute_r, ui.id().with(("mute", t)), Sense::click());
@@ -284,7 +288,7 @@ fn audio_tab(ui: &mut Ui, ed: &mut Editor) {
             let n = w.len().max(1);
             for x in 0..r.width() as usize {
                 let f = x as f64 / r.width() as f64;
-                let amp = w[((f * n as f64) as usize).min(n - 1)];
+                let amp = super::timeline::peak(&w, f * n as f64, (x + 1) as f64 / r.width() as f64 * n as f64);
                 let src = f * seg.source_duration_ms as f64;
                 let inside = src >= trim.start_ms as f64 && src < trim.end_ms as f64;
                 let h = (amp * 30.0).max(1.0);
@@ -635,11 +639,6 @@ fn edit_tab(ui: &mut Ui, ed: &mut Editor) {
 
 fn combo_transition(ui: &mut Ui, t: &mut Interpolation) {
     segmented(ui, t, &[(Interpolation::Smooth, "Smooth"), (Interpolation::Linear, "Linear"), (Interpolation::Hold, "Cut")], "Easing");
-}
-
-fn precise(ms: f64) -> String {
-    let ms = ms.max(0.0).round() as u64;
-    format!("{}:{:02}.{:03}", ms / 60_000, ms / 1000 % 60, ms % 1000)
 }
 
 /// Audio file picker on its own STA thread.

@@ -1,6 +1,6 @@
 # Switchboard (Rust)
 
-Technical notes for Switchboard 1.0, the Rust rewrite focused only on clipping: Instant Replay with separate Game, Chat and Microphone tracks, the clip library, the editor and montages, export for sharing, Auto Capture and automatic updates. The product overview is in the [repository README](../README.md).
+Technical notes for Switchboard 1.0, the Rust rewrite focused only on clipping: Instant Replay and session recording with separate Game, Chat and Microphone tracks, the clip library, the editor and montages, export for sharing, Auto Capture and automatic updates. The product overview is in the [repository README](../README.md).
 
 ## Layout
 
@@ -13,15 +13,15 @@ scripts/         review, soak and IPC helpers (PowerShell)
 
 One binary runs as two processes:
 
-- `switchboard-rs` / `--background`: tray icon, global hotkey, saved-clip notice, and the capture engine. Single instance per session; launching again opens the window.
+- `switchboard-rs` / `--background`: tray icon, global hotkeys, notices, and the capture engine. Single instance per session; launching again opens the window.
 - `switchboard-rs --ui`: the window. Started on demand, exits when closed, so a closed window costs nothing. It talks to the service over a per-user local named pipe (JSON lines).
 
 ## Window
 
 Follows `DESIGN.md`'s capture-only shell. One workspace, Clips, with a two-row command header:
 
-- Row 1: count and size, the recorder control (state, live Game/Chat/Mic levels, buffer line while filling; opens the replay popover), the save shortcut as keycaps, Save clip, Settings.
-- Row 2: search (Ctrl+F), game filter, sort, grid/list, open folder. With a selection it becomes selection actions (play, show in folder, Recycle Bin).
+- Row 1: count and size, the recorder control (state, live Game/Chat/Mic levels, buffer line while filling; opens the replay popover), Record (a clock and Mark moment while a session records), the save shortcut as keycaps, Save clip, Settings.
+- Row 2: search (Ctrl+F), filters (including Sessions), sort, grid/list, open folder. With a selection it becomes selection actions (play, show in folder, Recycle Bin).
 
 The library is grouped by day and virtualized: only rows in view are laid out and painted. Thumbnails decode once to a disk cache and at most 160 stay as textures. Settings is one full page of rows separated by space. Fonts and icons come from Windows (Segoe UI, Cascadia Mono, Segoe Fluent Icons), not the binary.
 
@@ -44,6 +44,10 @@ WASAPI capture:          Microphone = default microphone
 
 Save: last N seconds from the keyframe at or before the cut
   -> faststart MP4 (own muxer, edit lists align audio to video) -> Clips folder
+
+Session (Ctrl+Shift+F9 to start and stop): encoded packets copied from the disk ring every 500 ms
+  -> one growing MP4 per format, index written on stop, recovered on the next start after a crash
+  -> from a second 1080p60 engine instead when Sessions > Video is Smaller and replay records higher
 ```
 
 Raw frames never reach system memory. No FFmpeg, .NET or Chromium process is involved. Every stream is stamped with QueryPerformanceCounter time, so audio and video share one clock. Segment files use `FILE_ATTRIBUTE_TEMPORARY` and are deleted as the ring advances and when the engine stops.
@@ -125,7 +129,7 @@ UI renderer choice, bare 1080x720 window on this AMD system: eframe/OpenGL 240 M
 
 - A/V sync measured acoustically (camera and microphone), and with HEVC or AV1.
 - The window on screen with real input (review renders use the same rasterizer headlessly), and DPI changes while open.
-- NVIDIA and Intel encoders, HDR displays, exclusive fullscreen games, multi-GPU laptops.
+- Intel encoders, HDR displays, exclusive fullscreen games, multi-GPU laptops.
 - Long soaks (hours), a real sleep and wake (resume was exercised with simulated power broadcasts), display unplug (handled through the capture item's Closed event, not exercised), default microphone changes (event-driven reopen, not exercised).
 
 ## Known gaps

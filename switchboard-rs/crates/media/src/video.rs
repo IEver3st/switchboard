@@ -25,6 +25,7 @@
 
 use std::mem::ManuallyDrop;
 use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use anyhow::{Context, Result, anyhow, bail};
 use windows::Win32::Foundation::{HMODULE, RECT};
@@ -37,6 +38,51 @@ use windows::core::Interface;
 
 use crate::Frame;
 use crate::mf::{self, HNS_PER_MS, Major};
+use crate::scene::Painter;
+use crate::surface::Surface;
+
+const STAGING: usize = 4;
+const QUEUE_MS: f64 = 100.0;
+const QUEUE_BYTES: u64 = 96 << 20;
+
+pub fn even_up(v: u32) -> u32 {
+    (v + 1) & !1
+}
+
+pub struct Gpu {
+    pub device: ID3D11Device,
+    pub context: ID3D11DeviceContext,
+}
+
+impl Gpu {
+    fn create() -> Result<Arc<Gpu>> {
+        let (device, context) = create_device()?;
+        Ok(Arc::new(Gpu { device, context }))
+    }
+
+    pub fn shared() -> Result<Arc<Gpu>> {
+        static SHARED: Mutex<Weak<Gpu>> = Mutex::new(Weak::new());
+        let mut slot = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(gpu) = slot.upgrade().filter(|g| !g.lost()) {
+            return Ok(gpu);
+        }
+        let gpu = Gpu::create()?;
+        *slot = Arc::downgrade(&gpu);
+        Ok(gpu)
+    }
+
+    pub fn lost(&self) -> bool {
+        unsafe { self.device.GetDeviceRemovedReason() }.is_err()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Purpose {
+    Playback,
+    Stills,
+}
+
+pub struct Ticket(usize);
 
 /// Fits `w x h` inside `max_w x max_h` preserving aspect, never upscaling.
 /// Even dimensions keep every video processor happy.
@@ -54,11 +100,45 @@ pub fn fit(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
 pub struct Decoded {
     pub pts_ms: f64,
     pub duration_ms: f64,
-    sample: IMFSample,
+    image: Image,
+}
+
+enum Image {
+    Decoder(IMFSample),
+    Kept(Kept),
+}
+
+type SpareTextures = Arc<Mutex<Vec<ID3D11Texture2D>>>;
+
+struct Kept {
+    texture: ID3D11Texture2D,
+    spares: SpareTextures,
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        self.spares.lock().unwrap_or_else(PoisonError::into_inner).push(self.texture.clone());
+    }
+}
+
+impl Image {
+    fn sample(&self) -> Result<&IMFSample> {
+        match self {
+            Image::Decoder(s) => Ok(s),
+            Image::Kept(_) => bail!("the picture is on the GPU"),
+        }
+    }
+
+    fn texture(&self) -> Result<(ID3D11Texture2D, u32)> {
+        match self {
+            Image::Decoder(s) => texture_of(s),
+            Image::Kept(k) => Ok((k.texture.clone(), 0)),
+        }
+    }
 }
 
 pub struct VideoDecoder {
-    backend: Backend,
+    backend: ManuallyDrop<Backend>,
     /// Preview frame size.
     pub width: u32,
     pub height: u32,
@@ -76,11 +156,11 @@ impl VideoDecoder {
     /// `src_w x src_h` is the display size from probing; `out_w x out_h`
     /// the exact frame size to produce (see [`fit`] for an aspect-preserving
     /// size); `fps` the nominal rate (fallback frame duration only).
-    pub fn open(path: &Path, src_w: u32, src_h: u32, fps: f64, out_w: u32, out_h: u32) -> Result<VideoDecoder> {
+    pub fn open(path: &Path, src_w: u32, src_h: u32, fps: f64, out_w: u32, out_h: u32, purpose: Purpose) -> Result<VideoDecoder> {
         mf::init_thread();
         let (w, h) = (out_w.max(2), out_h.max(2));
         let frame_ms = if fps > 0.0 { 1000.0 / fps } else { 1000.0 / 30.0 };
-        let (backend, hardware) = match HwDecoder::open(path, w, h, src_w, src_h) {
+        let (backend, hardware) = match HwDecoder::open(path, w, h, src_w, src_h, purpose) {
             Ok(hw) => (Backend::Hw(Box::new(hw)), true),
             Err(hw_err) => {
                 switchboard_log::log!("media: hardware video decode unavailable, using software: {hw_err:#}");
@@ -96,7 +176,7 @@ impl VideoDecoder {
             Backend::Hw(_) => (w, h),
             Backend::Sw(s) => (s.width, s.height),
         };
-        Ok(VideoDecoder { backend, width, height, hardware, frame_ms, eof: false })
+        Ok(VideoDecoder { backend: ManuallyDrop::new(backend), width, height, hardware, frame_ms, eof: false })
     }
 
     /// Changes the size of frames rendered from now on. Frames already
@@ -107,11 +187,11 @@ impl VideoDecoder {
         if (w, h) == (self.width, self.height) {
             return Ok(());
         }
-        match &mut self.backend {
+        match &mut *self.backend {
             Backend::Hw(d) => d.set_output_size(w, h)?,
             Backend::Sw(d) => d.set_output_size(w, h)?,
         }
-        (self.width, self.height) = match &self.backend {
+        (self.width, self.height) = match &*self.backend {
             Backend::Hw(_) => (w, h),
             Backend::Sw(s) => (s.width, s.height),
         };
@@ -120,7 +200,7 @@ impl VideoDecoder {
 
     pub fn seek(&mut self, ms: f64) -> Result<()> {
         self.eof = false;
-        match &mut self.backend {
+        match &mut *self.backend {
             Backend::Hw(d) => d.seek(ms),
             Backend::Sw(d) => mf::seek(&d.reader, ms),
         }
@@ -131,7 +211,7 @@ impl VideoDecoder {
         if self.eof {
             return Ok(None);
         }
-        let sample = match &mut self.backend {
+        let sample = match &mut *self.backend {
             Backend::Hw(d) => d.next()?,
             Backend::Sw(d) => d.next()?,
         };
@@ -145,19 +225,91 @@ impl VideoDecoder {
             .filter(|d| *d > 0)
             .map(|d| d as f64 / HNS_PER_MS)
             .unwrap_or(self.frame_ms);
-        Ok(Some(Decoded { pts_ms: pts, duration_ms: dur, sample }))
+        Ok(Some(Decoded { pts_ms: pts, duration_ms: dur, image: Image::Decoder(sample) }))
+    }
+
+    pub fn keep(&mut self, d: Decoded) -> Result<Decoded> {
+        match (&mut *self.backend, &d.image) {
+            (Backend::Hw(hw), Image::Decoder(sample)) => {
+                let image = Image::Kept(hw.keep(sample)?);
+                Ok(Decoded { image, ..d })
+            }
+            _ => Ok(d),
+        }
+    }
+
+    pub fn queue_depth(&self) -> usize {
+        match &*self.backend {
+            Backend::Hw(hw) => {
+                let (w, h) = hw.display;
+                let room = QUEUE_BYTES / (w as u64 * h as u64 * 3 / 2).max(1);
+                ((QUEUE_MS / self.frame_ms).ceil() as usize).min(room as usize).clamp(4, 12)
+            }
+            Backend::Sw(_) => 3,
+        }
     }
 
     /// Converts a decoded frame to RGBA (alpha 255). `reuse` supplies a
     /// buffer so playback doesn't allocate 2 MB per frame.
     pub fn render(&mut self, d: &Decoded, reuse: Option<Vec<u8>>) -> Result<Frame> {
+        let ticket = self.submit(d)?;
+        self.collect(d, ticket, reuse)
+    }
+
+    pub fn submit(&mut self, d: &Decoded) -> Result<Option<Ticket>> {
+        match &mut *self.backend {
+            Backend::Hw(hw) => hw.submit(&d.image),
+            Backend::Sw(_) => Ok(None),
+        }
+    }
+
+    pub fn collect(&mut self, d: &Decoded, ticket: Option<Ticket>, reuse: Option<Vec<u8>>) -> Result<Frame> {
         let mut rgba = reuse.unwrap_or_default();
         rgba.resize(self.width as usize * self.height as usize * 4, 0);
-        match &mut self.backend {
-            Backend::Hw(hw) => hw.convert_into(&d.sample, &mut rgba)?,
-            Backend::Sw(sw) => sw.convert_into(&d.sample, &mut rgba)?,
+        match &mut *self.backend {
+            Backend::Hw(hw) => {
+                let ticket = match ticket {
+                    Some(t) => t,
+                    None => hw.submit(&d.image)?.ok_or_else(|| anyhow!("no free readback buffer"))?,
+                };
+                hw.converter.read(ticket, &mut rgba)?;
+            }
+            Backend::Sw(sw) => sw.convert_into(d.image.sample()?, &mut rgba)?,
         }
         Ok(Frame { source_ms: d.pts_ms, width: self.width, height: self.height, rgba })
+    }
+
+    pub fn discard(&mut self, ticket: Ticket) {
+        if let Backend::Hw(hw) = &mut *self.backend {
+            hw.converter.free.push(ticket.0);
+        }
+    }
+
+    pub fn present(&mut self, d: &Decoded, surface: &Surface, painter: Option<&Painter>) -> Result<()> {
+        let Backend::Hw(hw) = &*self.backend else { bail!("software frames can't be presented") };
+        let (tex, slice) = d.image.texture()?;
+        surface.present(&hw.gpu, (self.width, self.height), (&tex, slice, hw.src_rect, hw.color), d.pts_ms, painter)
+    }
+
+    pub fn device_lost(&self) -> bool {
+        matches!(&*self.backend, Backend::Hw(hw) if hw.gpu.lost())
+    }
+}
+
+impl Drop for VideoDecoder {
+    fn drop(&mut self) {
+        if !self.device_lost() {
+            unsafe { ManuallyDrop::drop(&mut self.backend) };
+        }
+    }
+}
+
+fn texture_of(sample: &IMFSample) -> Result<(ID3D11Texture2D, u32)> {
+    unsafe {
+        let dxgi: IMFDXGIBuffer = sample.GetBufferByIndex(0)?.cast().context("decoder output is not a GPU texture")?;
+        let mut raw = std::ptr::null_mut();
+        dxgi.GetResource(&ID3D11Texture2D::IID, &mut raw)?;
+        Ok((ID3D11Texture2D::from_raw(raw), dxgi.GetSubresourceIndex()?))
     }
 }
 
@@ -177,6 +329,8 @@ struct HwDecoder {
     /// report an aperture).
     display: (u32, u32),
     converter: Converter,
+    kept: ((u32, u32, DXGI_FORMAT), SpareTextures),
+    gpu: Arc<Gpu>,
     _manager: IMFDXGIDeviceManager,
 }
 
@@ -187,14 +341,17 @@ enum Pull {
 }
 
 impl HwDecoder {
-    fn open(path: &Path, out_w: u32, out_h: u32, src_w: u32, src_h: u32) -> Result<HwDecoder> {
-        let (device, context) = create_device()?;
+    fn open(path: &Path, out_w: u32, out_h: u32, src_w: u32, src_h: u32, purpose: Purpose) -> Result<HwDecoder> {
+        let gpu = match purpose {
+            Purpose::Playback => Gpu::shared()?,
+            Purpose::Stills => Gpu::create()?,
+        };
         let manager = unsafe {
             let mut token = 0u32;
             let mut m = None;
             MFCreateDXGIDeviceManager(&mut token, &mut m)?;
             let m = m.ok_or_else(|| anyhow!("no DXGI device manager"))?;
-            m.ResetDevice(&device, token)?;
+            m.ResetDevice(&gpu.device, token)?;
             m
         };
         let reader = mf::open_reader(path, None)?;
@@ -222,7 +379,7 @@ impl HwDecoder {
             Some(ref t) => find_decoder(t, &manager).or_else(|_| find_decoder(&native, &manager))?,
             None => find_decoder(&native, &manager)?,
         };
-        let converter = Converter::new(&device, &context, out_w, out_h)?;
+        let converter = Converter::new(&gpu, out_w, out_h)?;
         let mut d = HwDecoder {
             reader,
             stream,
@@ -233,6 +390,8 @@ impl HwDecoder {
             color: DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
             display: (src_w, src_h),
             converter,
+            kept: Default::default(),
+            gpu,
             _manager: manager,
         };
         d.read_output_type()?;
@@ -242,20 +401,17 @@ impl HwDecoder {
         }
         // Prove the whole chain once (decode, GPU texture, conversion)
         // so failures fall back to software here, not mid-playback.
-        let first = d.next()?.ok_or_else(|| anyhow!("no video frames"))?;
+        let first = Image::Decoder(d.next()?.ok_or_else(|| anyhow!("no video frames"))?);
         let mut scratch = vec![0u8; out_w as usize * out_h as usize * 4];
-        d.convert_into(&first, &mut scratch)?;
+        let ticket = d.submit(&first)?.ok_or_else(|| anyhow!("no readback buffer"))?;
+        d.converter.read(ticket, &mut scratch)?;
         drop(first);
         d.seek(0.0)?;
         Ok(d)
     }
 
     fn set_output_size(&mut self, w: u32, h: u32) -> Result<()> {
-        let device = unsafe { self.converter.context.GetDevice()? };
-        let converter = Converter::new(&device, &self.converter.context, w, h)?;
-        // Release the old processor and textures before the new ones are used.
-        self.converter.proc = None;
-        self.converter = converter;
+        self.converter = Converter::new(&self.gpu, w, h)?;
         Ok(())
     }
 
@@ -300,7 +456,7 @@ impl HwDecoder {
                 Pull::Sample(s) => return Ok(Some(s)),
                 Pull::StreamChange => {
                     self.read_output_type()?;
-                    self.converter.reset();
+                    self.converter.scaler.proc = None;
                 }
                 Pull::NeedInput => {
                     if self.draining {
@@ -339,17 +495,39 @@ impl HwDecoder {
         }
     }
 
-    fn convert_into(&mut self, sample: &IMFSample, out: &mut [u8]) -> Result<()> {
-        unsafe {
-            let buffer = sample.GetBufferByIndex(0)?;
-            let dxgi: IMFDXGIBuffer = buffer.cast().context("decoder output is not a GPU texture")?;
-            let mut raw = std::ptr::null_mut();
-            dxgi.GetResource(&ID3D11Texture2D::IID, &mut raw)?;
-            let tex = ID3D11Texture2D::from_raw(raw);
-            let slice = dxgi.GetSubresourceIndex()?;
-            self.converter.convert(&tex, slice, self.src_rect, self.color)?;
+    fn keep(&mut self, sample: &IMFSample) -> Result<Kept> {
+        let (source, slice) = texture_of(sample)?;
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { source.GetDesc(&mut desc) };
+        let key = (desc.Width, desc.Height, desc.Format);
+        if self.kept.0 != key {
+            self.kept = (key, Default::default());
         }
-        self.converter.read(out)
+        let spare = self.kept.1.lock().unwrap_or_else(PoisonError::into_inner).pop();
+        let texture = match spare {
+            Some(t) => t,
+            None => {
+                let desc = D3D11_TEXTURE2D_DESC {
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: D3D11_BIND_DECODER.0 as u32,
+                    CPUAccessFlags: 0,
+                    MiscFlags: 0,
+                    ..desc
+                };
+                let mut t = None;
+                unsafe { self.gpu.device.CreateTexture2D(&desc, None, Some(&mut t)) }.context("preview picture")?;
+                t.ok_or_else(|| anyhow!("texture creation failed"))?
+            }
+        };
+        unsafe { self.gpu.context.CopySubresourceRegion(&texture, 0, 0, 0, 0, &source, slice, None) };
+        Ok(Kept { texture, spares: self.kept.1.clone() })
+    }
+
+    fn submit(&mut self, image: &Image) -> Result<Option<Ticket>> {
+        let (tex, slice) = image.texture()?;
+        self.converter.submit(&tex, slice, self.src_rect, self.color)
     }
 }
 
@@ -363,9 +541,9 @@ impl Drop for HwDecoder {
             let _ = self.activate.ShutdownObject();
             // D3D11 destroys released objects lazily; flush so the driver's
             // decoder allocations go with this decoder.
-            self.converter.proc = None;
-            self.converter.context.ClearState();
-            self.converter.context.Flush();
+            self.converter.scaler.proc = None;
+            self.gpu.context.ClearState();
+            self.gpu.context.Flush();
         }
     }
 }
@@ -373,7 +551,7 @@ impl Drop for HwDecoder {
 impl HwDecoder {
     #[doc(hidden)]
     pub fn device(&self) -> Option<ID3D11Device> {
-        unsafe { self.converter.context.GetDevice().ok() }
+        Some(self.gpu.device.clone())
     }
 }
 
@@ -470,24 +648,27 @@ fn color_space(matrix: u32, full_range: bool, height: u32) -> DXGI_COLOR_SPACE_T
     }
 }
 
-/// D3D11 video processor: decoder texture slice -> preview-sized RGBA.
+/// D3D11 video processor: decoder texture slice -> RGB picture.
 ///
 /// The picture is scaled to exactly `out_w x out_h` (any size, odd included)
-/// in the top-left of textures rounded up to even dimensions, and only that
-/// area is read back.
-struct Converter {
-    context: ID3D11DeviceContext,
+/// in the top-left of a target rounded up to even dimensions.
+pub struct Scaler {
     vdev: ID3D11VideoDevice,
     vctx: ID3D11VideoContext1,
     out_w: u32,
     out_h: u32,
-    tex_w: u32,
-    tex_h: u32,
     target: ID3D11Texture2D,
-    staging: ID3D11Texture2D,
+    proc: Option<Processor>,
+}
+
+struct Converter {
+    context: ID3D11DeviceContext,
+    scaler: Scaler,
+    staging: Vec<ID3D11Texture2D>,
+    free: Vec<usize>,
+    make_staging: Box<dyn Fn() -> Result<ID3D11Texture2D>>,
     /// The target is RGBA (no CPU swizzle) when the processor supports it.
     rgba_target: bool,
-    proc: Option<Processor>,
 }
 
 type ProcKey = (u32, u32, DXGI_FORMAT, [i32; 4], i32);
@@ -504,10 +685,9 @@ struct Processor {
 const MAX_INPUT_VIEWS: usize = 48;
 
 impl Converter {
-    fn new(device: &ID3D11Device, context: &ID3D11DeviceContext, out_w: u32, out_h: u32) -> Result<Converter> {
-        let vdev: ID3D11VideoDevice = device.cast().context("no D3D11 video device")?;
-        let vctx: ID3D11VideoContext1 = context.cast().context("no D3D11 video context")?;
-        let (tex_w, tex_h) = ((out_w + 1) & !1, (out_h + 1) & !1);
+    fn new(gpu: &Arc<Gpu>, out_w: u32, out_h: u32) -> Result<Converter> {
+        let vdev: ID3D11VideoDevice = gpu.device.cast().context("no D3D11 video device")?;
+        let (tex_w, tex_h) = (even_up(out_w), even_up(out_h));
         // Probe output format support with a representative enumerator.
         let rgba_target = unsafe {
             let desc = content_desc(1920, 1080, tex_w, tex_h);
@@ -517,7 +697,8 @@ impl Converter {
                 .is_some_and(|flags| flags & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT.0 as u32 != 0)
         };
         let format = if rgba_target { DXGI_FORMAT_R8G8B8A8_UNORM } else { DXGI_FORMAT_B8G8R8A8_UNORM };
-        let make = |usage: D3D11_USAGE, bind: u32, cpu: u32| -> Result<ID3D11Texture2D> {
+        let owner = gpu.clone();
+        let make = move |usage: D3D11_USAGE, bind: u32, cpu: u32| -> Result<ID3D11Texture2D> {
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: tex_w,
                 Height: tex_h,
@@ -531,20 +712,77 @@ impl Converter {
                 MiscFlags: 0,
             };
             let mut t = None;
-            unsafe { device.CreateTexture2D(&desc, None, Some(&mut t))? };
+            unsafe { owner.device.CreateTexture2D(&desc, None, Some(&mut t))? };
             t.ok_or_else(|| anyhow!("texture creation failed"))
         };
         let target = make(D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET.0 as u32, 0)?;
-        let staging = make(D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ.0 as u32)?;
-        Ok(Converter { context: context.clone(), vdev, vctx, out_w, out_h, tex_w, tex_h, target, staging, rgba_target, proc: None })
+        Ok(Converter {
+            context: gpu.context.clone(),
+            scaler: Scaler::new(gpu, target, out_w, out_h)?,
+            staging: Vec::new(),
+            free: Vec::new(),
+            make_staging: Box::new(move || make(D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ.0 as u32)),
+            rgba_target,
+        })
     }
 
-    /// Drops the processor and cached views (decoder textures changed).
-    fn reset(&mut self) {
-        self.proc = None;
+    fn submit(&mut self, tex: &ID3D11Texture2D, slice: u32, src: RECT, color: DXGI_COLOR_SPACE_TYPE) -> Result<Option<Ticket>> {
+        let slot = match self.free.pop() {
+            Some(i) => i,
+            None if self.staging.len() < STAGING => {
+                self.staging.push((self.make_staging)()?);
+                self.staging.len() - 1
+            }
+            None => return Ok(None),
+        };
+        if let Err(e) = self.scaler.blt(tex, slice, src, color) {
+            self.free.push(slot);
+            return Err(e);
+        }
+        unsafe {
+            self.context.CopyResource(&self.staging[slot], &self.scaler.target);
+            self.context.Flush();
+        }
+        Ok(Some(Ticket(slot)))
     }
 
-    fn convert(&mut self, tex: &ID3D11Texture2D, slice: u32, src: RECT, color: DXGI_COLOR_SPACE_TYPE) -> Result<()> {
+    /// Copies the converted frame to the CPU as RGBA, alpha 255.
+    fn read(&mut self, ticket: Ticket, out: &mut [u8]) -> Result<()> {
+        let (w, h) = (self.scaler.out_w as usize, self.scaler.out_h as usize);
+        self.free.push(ticket.0);
+        let staging = &self.staging[ticket.0];
+        unsafe {
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            self.context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).context("map preview frame")?;
+            let base = mapped.pData as *const u8;
+            let pitch = mapped.RowPitch as usize;
+            for y in 0..h {
+                let row = std::slice::from_raw_parts(base.add(y * pitch), w * 4);
+                let dst = &mut out[y * w * 4..(y + 1) * w * 4];
+                if self.rgba_target {
+                    dst.copy_from_slice(row);
+                    // The processor fills alpha opaque; enforce it anyway.
+                    for px in dst.chunks_exact_mut(4) {
+                        px[3] = 255;
+                    }
+                } else {
+                    bgra_to_rgba(row, dst);
+                }
+            }
+            self.context.Unmap(staging, 0);
+        }
+        Ok(())
+    }
+}
+
+impl Scaler {
+    pub fn new(gpu: &Gpu, target: ID3D11Texture2D, out_w: u32, out_h: u32) -> Result<Scaler> {
+        let vdev: ID3D11VideoDevice = gpu.device.cast().context("no D3D11 video device")?;
+        let vctx: ID3D11VideoContext1 = gpu.context.cast().context("no D3D11 video context")?;
+        Ok(Scaler { vdev, vctx, out_w, out_h, target, proc: None })
+    }
+
+    pub fn blt(&mut self, tex: &ID3D11Texture2D, slice: u32, src: RECT, color: DXGI_COLOR_SPACE_TYPE) -> Result<()> {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { tex.GetDesc(&mut desc) };
         // Clamp the visible rect to the texture.
@@ -595,7 +833,7 @@ impl Converter {
 
     fn build(&self, key: ProcKey, src: RECT, color: DXGI_COLOR_SPACE_TYPE) -> Result<Processor> {
         unsafe {
-            let desc = content_desc(key.0, key.1, self.tex_w, self.tex_h);
+            let desc = content_desc(key.0, key.1, even_up(self.out_w), even_up(self.out_h));
             let enumerator = self.vdev.CreateVideoProcessorEnumerator(&desc)?;
             let vp = self.vdev.CreateVideoProcessor(&enumerator, 0)?;
             let dst = RECT { left: 0, top: 0, right: self.out_w as i32, bottom: self.out_h as i32 };
@@ -615,34 +853,6 @@ impl Converter {
             let out_view = out_view.ok_or_else(|| anyhow!("no video processor output view"))?;
             Ok(Processor { key, enumerator, vp, out_view, views: Vec::new() })
         }
-    }
-
-    /// Copies the converted frame to the CPU as RGBA, alpha 255.
-    fn read(&mut self, out: &mut [u8]) -> Result<()> {
-        let (w, h) = (self.out_w as usize, self.out_h as usize);
-        unsafe {
-            self.context.CopyResource(&self.staging, &self.target);
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            // Map waits for the GPU work above.
-            self.context.Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).context("map preview frame")?;
-            let base = mapped.pData as *const u8;
-            let pitch = mapped.RowPitch as usize;
-            for y in 0..h {
-                let row = std::slice::from_raw_parts(base.add(y * pitch), w * 4);
-                let dst = &mut out[y * w * 4..(y + 1) * w * 4];
-                if self.rgba_target {
-                    dst.copy_from_slice(row);
-                    // The processor fills alpha opaque; enforce it anyway.
-                    for px in dst.chunks_exact_mut(4) {
-                        px[3] = 255;
-                    }
-                } else {
-                    bgra_to_rgba(row, dst);
-                }
-            }
-            self.context.Unmap(&self.staging, 0);
-        }
-        Ok(())
     }
 }
 
@@ -813,14 +1023,14 @@ pub fn debug_mem_steps(path: &Path, mark: &mut dyn FnMut(&str)) -> Result<()> {
     // Repeated open/close shows whether anything accumulates.
     for round in 0..4 {
         let (w, h) = fit(info.width, info.height, 960, 540);
-        let mut dec = VideoDecoder::open(path, info.width, info.height, info.fps, w, h)?;
+        let mut dec = VideoDecoder::open(path, info.width, info.height, info.fps, w, h, Purpose::Playback)?;
         mark(&format!("round {round}: decoder open (hardware {})", dec.hardware));
         for _ in 0..120 {
             let Some(d) = dec.next()? else { break };
             let _ = dec.render(&d, None)?;
         }
         mark(&format!("round {round}: 120 frames"));
-        let device = match &dec.backend {
+        let device = match &*dec.backend {
             Backend::Hw(h) => h.device(),
             Backend::Sw(_) => None,
         };

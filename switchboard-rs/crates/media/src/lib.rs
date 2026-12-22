@@ -12,22 +12,34 @@ use std::path::Path;
 
 use anyhow::{Result, bail};
 
+mod aac;
 mod audio;
 mod mf;
 mod mp4;
 mod player;
+pub mod scene;
+pub mod sound_events;
+pub mod speech;
+mod surface;
 mod video;
 mod waveform;
 
-pub use player::Player;
+pub use player::{Output, Player};
+pub use scene::Painter;
+pub use surface::{Shown, Surface};
 pub use video::fit;
+pub use waveform::SHAPE_EXPONENT;
 
 /// Normalized peak waveform per audio track: `buckets` values in 0..=1 for
 /// each track (in [`MediaInfo::tracks`] order) spanning the clip duration.
 /// Each track is normalized to its own peak and shaped with exponent 0.58,
 /// as in the Electron app. Tracks decode in parallel.
 pub fn waveforms(path: &Path, buckets: usize) -> Result<Vec<Vec<f32>>> {
-    waveform::waveforms(path, buckets)
+    waveform::waveforms(path, |_| buckets, &std::sync::atomic::AtomicBool::new(false))
+}
+
+pub fn detailed_waveforms(path: &Path, per_second: f64, range: (usize, usize), cancel: &std::sync::atomic::AtomicBool) -> Result<Vec<Vec<f32>>> {
+    waveform::waveforms(path, |ms| ((ms / 1000.0 * per_second) as usize).clamp(range.0, range.1), cancel)
 }
 
 /// Diagnostics: private-bytes checkpoints through video decoder setup.
@@ -331,7 +343,7 @@ impl FrameGrabber {
             bail!("the file has no video");
         }
         let (w, h) = video::fit(info.width, info.height, max_w, max_h);
-        let decoder = video::VideoDecoder::open(path, info.width, info.height, info.fps, w, h)?;
+        let decoder = video::VideoDecoder::open(path, info.width, info.height, info.fps, w, h, video::Purpose::Stills)?;
         Ok(FrameGrabber { decoder, duration_ms: info.duration_ms as f64 })
     }
 

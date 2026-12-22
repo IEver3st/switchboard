@@ -48,6 +48,7 @@ pub mod icon {
     pub const ZOOM_OUT: &str = "\u{E71F}";
     pub const MUSIC: &str = "\u{E8D6}";
     pub const INSPECTOR: &str = "\u{E89F}";
+    pub const SAVE: &str = "\u{E74E}";
     pub const ADD: &str = "\u{E710}";
 }
 
@@ -311,8 +312,8 @@ pub fn fader_row_from(
 
 pub fn labeled_row<R>(ui: &mut Ui, name: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
     ui.horizontal(|ui| {
-        ui.set_min_height(30.0);
-        row_label(ui, name, 30.0);
+        ui.set_min_height(32.0);
+        row_label(ui, name, 32.0);
         add(ui)
     })
     .inner
@@ -442,6 +443,21 @@ pub fn level_bar(ui: &Ui, rect: Rect, level: f32, color: Color32) {
         fill.set_width((rect.width() * shown).max(2.0));
         p.rect_filled(fill, CornerRadius::same(2), color);
     }
+}
+
+pub fn progress_row(ui: &mut Ui, text: &str, fraction: Option<f32>) -> bool {
+    let readout = fraction.map(|f| format!("{:.0}%", f * 100.0)).unwrap_or_default();
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(text).font(font(12.5)).color(TEXT_SECONDARY));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(egui::RichText::new(readout).font(font_mono(11.5)).color(TEXT_DESCRIPTION));
+        });
+    });
+    ui.add_space(4.0);
+    let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
+    level_bar(ui, bar, fraction.unwrap_or(0.0).powi(2), ACCENT);
+    ui.add_space(8.0);
+    button(ui, Kind::Secondary, None, "Cancel", true).clicked()
 }
 
 pub fn status_dot(ui: &Ui, center: egui::Pos2, color: Color32) {

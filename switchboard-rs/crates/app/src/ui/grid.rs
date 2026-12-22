@@ -36,6 +36,11 @@ pub(super) fn elided(ui: &Ui, text: &str, font: FontId, color: Color32, width: f
 
 pub(super) fn meta_line(c: &Clip, today: i32, grouped: bool) -> String {
     let how = match (c.source, c.events.first()) {
+        _ if c.session => match c.events.len() {
+            0 => "Session".into(),
+            1 => "Session \u{b7} 1 moment".into(),
+            n => format!("Session \u{b7} {n} moments"),
+        },
         (CaptureSource::Auto, Some(e)) => format!("{} \u{b7} Auto capture", sentence_case(&e.replace('-', " "))),
         (CaptureSource::Auto, None) => "Auto capture".into(),
         (CaptureSource::Manual, _) => "Manual capture".into(),
@@ -326,6 +331,7 @@ impl App {
         let favorite = clip.favorite;
         let file = clip.file_name.clone();
         let title = clip.title.clone();
+        let condensable = clip.session && !clip.events.is_empty();
         ui.set_width(232.0);
         ui.spacing_mut().item_spacing.y = 0.0;
         let star = if favorite { icon::STAR_FILLED } else { icon::STAR };
@@ -356,6 +362,10 @@ impl App {
             ui.close();
         }
         menu_divider(ui);
+        if condensable && menu_item(ui, Some(icon::SAVE), "Delete, keep moments\u{2026}", TEXT_SECONDARY).clicked() {
+            self.ask_condense(&file, None);
+            ui.close();
+        }
         let selection = self.lib.selected_paths();
         let targets = if selection.contains(path) && selection.len() > 1 { selection } else { vec![path.clone()] };
         let label = if targets.len() == 1 {

@@ -30,13 +30,24 @@ It is one small native program written in Rust. There is no browser engine, no b
 - Game, Chat and Microphone are recorded on separate audio tracks. Game is every app except Discord, Chat is Discord (picked up even if you open it after replay starts), and each can instead follow a specific output device (useful with SteelSeries Sonar or similar mixers).
 - Replay picks up again by itself after the PC sleeps, and restarts itself if capture stops.
 - A global shortcut saves the clip, and a small notice confirms it without taking focus from your game.
+- **Save by voice** (off by default): say "clip that", or a phrase you choose, instead of pressing the shortcut. Windows recognizes it on your PC.
 - Up to 4K at 30, 60, 120 or 144 fps, with Standard, High and Ultra quality.
 - **Show cursor** draws the mouse pointer into the video. **Record cursor track** (on by default) saves a `<clip>.cursor.json` beside each clip with the pointer's path and clicks on the clip's timeline, so an editor can draw its own cursor. Only the pointer position and the left, right and middle buttons are recorded. Moving a clip to the Recycle Bin from Switchboard takes its cursor track with it.
+
+### Session recording
+
+- Press **Ctrl+Shift+F9** to record a whole play session and press it again to stop. It works with Instant Replay on or off. By default it uses the same encoder, so recording a session costs no extra graphics work.
+- While a session records, the save shortcut also marks the moment, so you can find it later.
+- Open the session in the editor and its **Moments** tab lists every mark. **Find moments** listens for laughing, shouting and everyone talking at once, and adds those. Pick the good ones, then make a montage or save each as its own clip at full quality.
+- **Vertical clips** turns the picked moments into 9:16 videos for TikTok, Shorts and Reels: gameplay, whole screen, or your camera on top, with captions if you want them.
+- Choose games to record automatically. A session starts when the game opens and ends when it closes.
+- Keep sessions small: record them at 1080p while replay stays at full quality, set a storage limit that deletes the oldest ones first, or delete a session and keep its moments as clips. Favorites and sessions used in a project are never deleted by the limit.
+- If the PC or the app crashes mid-session, Switchboard finishes the file the next time it starts. It stops by itself before the drive fills up.
 
 ### Clip library
 
 - Clips grouped by day with thumbnails, length, game and how long ago they were saved.
-- Search, filters (favorites, game, Auto Capture or manual, events, date), six sort orders, and grid or list view.
+- Search, filters (favorites, game, sessions, Auto Capture or manual, events, date), six sort orders, and grid or list view.
 - Rename, favorite, play, show in folder, or move to the Recycle Bin. Multi-select works with Ctrl and Shift.
 
 ### Editor
@@ -46,6 +57,7 @@ It is one small native program written in Rust. There is no browser engine, no b
 - Trim, split, duplicate and reorder on a timeline with a filmstrip and a waveform for every track.
 - Per-track levels, mutes, trims and volume automation, plus overall clip volume.
 - Framing for vertical and square canvases (9:16, 1:1, 4:5, 16:9), speed changes, freeze frames, text, blur and pixelate overlays, and picture adjustments.
+- **Captions** writes what you and your friends say, word by word, in your choice of style. Lines can be edited. Speech is recognized on your PC after a one-time 200 MB download.
 - Every change autosaves as a draft. Drafts clear three hours after their last save unless you keep them, and a discarded draft can be brought back with Undo.
 
 ### Montages
@@ -73,7 +85,7 @@ It is one small native program written in Rust. There is no browser engine, no b
 
 ![Audio track settings](docs/images/native/settings.jpg)
 
-Everything is on one page: replay length and shortcut, display or app, resolution, frame rate, quality and video format, the cursor and cursor track, which device each audio track records, the levels new edits start with, Auto Capture, the clips folder, updates, start with Windows, and diagnostics for reporting a problem.
+Everything is on one page: replay length, the clip and session shortcuts, display or app, resolution, frame rate, quality and video format, the cursor and cursor track, which device each audio track records, the levels new edits start with, Auto Capture, the clips folder, updates, start with Windows, and diagnostics for reporting a problem.
 
 ## Resource use
 
@@ -101,7 +113,7 @@ The executable is not code-signed yet, so Windows SmartScreen may warn the first
 ### Requirements
 
 - Windows 10 version 2004 or later, or Windows 11. Separate Game and Chat tracks rely on per-process audio capture, which needs 2004 or later.
-- A graphics card with a hardware H.264 encoder. Media Foundation picks NVIDIA, AMD or Intel; only AMD has been tested so far.
+- A graphics card with a hardware H.264 encoder. NVIDIA and AMD cards are confirmed working; Intel should work but hasn't been tested.
 - Nothing else to install. The executable carries its own C runtime, so no Visual C++ redistributable is needed. Sharing uses [FFmpeg](https://ffmpeg.org/download.html): when it isn't already on your `PATH` or next to the executable, Switchboard fetches a checked build once in the background on first start, and retries when you share if that download failed. Recording, saving and editing never use it.
 - Windows N editions need Microsoft's Media Feature Pack, because recording uses Media Foundation.
 
@@ -144,7 +156,7 @@ The 0.9 Electron app is kept on the `archive/electron-0.9` branch.
 
 ## Known limits
 
-- Tested on AMD graphics. NVIDIA and Intel encoders, HDR displays and multi-GPU laptops are not verified yet.
+- Works on AMD and NVIDIA graphics. Intel encoders, HDR displays and multi-GPU laptops are not verified yet.
 - Apps running as administrator can't be recorded on their own; record the display instead.
 - The window has no screen-reader support yet.
 

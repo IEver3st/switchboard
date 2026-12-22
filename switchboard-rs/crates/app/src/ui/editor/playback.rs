@@ -19,9 +19,11 @@ use std::sync::Arc;
 
 use switchboard_media::{Frame, MediaInfo};
 use switchboard_project::Project;
+use windows::Win32::Foundation::HWND;
 
 use crate::media_client::{self, FrameSection, Host};
-use crate::media_host::Cmd;
+use crate::media_host::{Cmd, Present};
+use crate::preview_surface::{Placement, PreviewSurface};
 
 /// Frames a requested preview size must hold before the helper is asked to
 /// re-render at it (window resizes produce a new size every frame).
@@ -52,10 +54,20 @@ pub struct Playback {
     frame: Option<Arc<Frame>>,
     frame_seq: u64,
     repaint: egui::Context,
+    window: Option<HWND>,
+    surface: Option<PreviewSurface>,
+    surface_shared: bool,
+    surface_broken: bool,
+    asked_present: Present,
+    canvas: Option<(u32, u32)>,
+    canvas_candidate: ((u32, u32), u32),
+    /// Newest CPU frame when the picture last left the surface.
+    left_surface_at: u64,
+    surface_pass: u64,
 }
 
 impl Playback {
-    pub fn new(ctx: &egui::Context) -> Playback {
+    pub fn new(ctx: &egui::Context, window: Option<HWND>) -> Playback {
         Playback {
             host: None,
             section: None,
@@ -75,7 +87,85 @@ impl Playback {
             frame: None,
             frame_seq: 0,
             repaint: ctx.clone(),
+            window,
+            surface: None,
+            surface_shared: false,
+            surface_broken: false,
+            asked_present: Present::default(),
+            canvas: None,
+            canvas_candidate: ((0, 0), 0),
+            left_surface_at: 0,
+            surface_pass: 0,
         }
+    }
+
+    /// Chooses how the picture reaches the screen for this pass. Returns true
+    /// while the composition surface shows it, so nothing needs painting.
+    pub fn present(&mut self, on_surface: bool, fast_status: bool, clip: [f32; 4], picture: [f32; 4], composed: Option<Option<&str>>) -> bool {
+        let canvas = composed.map(|_| self.settled_canvas((clip[2] as u32, clip[3] as u32)));
+        self.surface_pass = self.repaint.cumulative_pass_nr();
+        let status = self.host.as_ref().filter(|h| h.alive()).and_then(|h| h.status()).unwrap_or_default();
+        let want = on_surface && self.surface_shared && !self.surface_broken && !status.surface_failed;
+        let wanted = Present { surface: want, fast_status, canvas, selected: composed.flatten().map(str::to_string) };
+        if self.asked_present != wanted
+            && let Some(h) = self.host.as_ref().filter(|h| h.alive())
+        {
+            if self.asked_present.surface && !want {
+                self.left_surface_at = self.section.as_ref().map_or(0, |s| s.view().latest());
+            }
+            h.send(&Cmd::Present(wanted.clone()));
+            self.asked_present = wanted;
+        }
+        let Some(surface) = &mut self.surface else { return false };
+        match status.surface {
+            Some(pixels) if want => {
+                let picture = if status.composed { clip } else { picture };
+                if let Err(e) = surface.show(Placement { clip, picture, pixels }) {
+                    switchboard_log::log!("preview surface unavailable, drawing frames instead: {e:#}");
+                    self.surface_broken = true;
+                    surface.hide();
+                    self.repaint.request_repaint();
+                    return false;
+                }
+            }
+            _ if want => {}
+            _ => {
+                let arrived = self.section.as_ref().is_some_and(|s| s.view().latest() > self.left_surface_at);
+                if arrived || status.surface_failed || self.surface_broken || self.host.is_none() {
+                    surface.hide();
+                }
+            }
+        }
+        surface.visible()
+    }
+
+    fn settled_canvas(&mut self, size: (u32, u32)) -> (u32, u32) {
+        if self.canvas_candidate.0 == size {
+            self.canvas_candidate.1 += 1;
+        } else {
+            self.canvas_candidate = (size, 1);
+        }
+        if self.canvas != Some(size) {
+            if self.canvas.is_none() || self.canvas_candidate.1 >= SIZE_SETTLE_FRAMES {
+                self.canvas = Some(size);
+            } else {
+                self.repaint.request_repaint();
+            }
+        }
+        self.canvas.unwrap_or(size)
+    }
+
+    /// Hides the surface when the preview wasn't drawn in this pass.
+    pub fn end_pass(&mut self) {
+        if self.surface_pass != self.repaint.cumulative_pass_nr()
+            && let Some(s) = &mut self.surface
+        {
+            s.hide();
+        }
+    }
+
+    pub fn on_surface(&self) -> bool {
+        self.surface.as_ref().is_some_and(PreviewSurface::visible)
     }
 
     /// The live helper, starting one (and bringing it up to date) if there
@@ -100,6 +190,7 @@ impl Playback {
             }
         };
         h.set_repaint(Some(self.repaint.clone()));
+        self.share_surface(&h);
         h.send(&Cmd::Volume { volume: self.volume, muted: self.muted });
         for (clip_id, &(width, height)) in &self.sizes {
             h.send(&Cmd::Size { clip_id: clip_id.clone(), width, height });
@@ -111,6 +202,30 @@ impl Playback {
         self.host = Some(h.clone());
         self.sync_project(project, paths);
         Some(h)
+    }
+
+    fn share_surface(&mut self, h: &Host) {
+        self.surface_shared = false;
+        self.asked_present = Present::default();
+        let Some(window) = self.window.filter(|_| !self.surface_broken) else { return };
+        self.surface = None;
+        let shared = PreviewSurface::create(window).and_then(|s| {
+            h.share_surface(s.handle())?;
+            Ok(s)
+        });
+        match shared {
+            Ok(s) => {
+                self.surface = Some(s);
+                self.surface_shared = true;
+                let wanted = Present { surface: true, ..Present::default() };
+                h.send(&Cmd::Present(wanted.clone()));
+                self.asked_present = wanted;
+            }
+            Err(e) => {
+                switchboard_log::log!("preview surface unavailable, drawing frames instead: {e:#}");
+                self.surface_broken = true;
+            }
+        }
     }
 
     /// Sends the project when it changed since the helper last saw it.
@@ -170,6 +285,8 @@ impl Playback {
         let Some(h) = self.host.clone() else { return };
         if !h.alive() {
             self.host = None;
+            self.surface = None;
+            self.surface_shared = false;
             self.playing = false;
             self.error = Some("The preview stopped unexpectedly. Seek or press Play to restart it.".into());
             return;
@@ -215,6 +332,10 @@ impl Playback {
     /// Identifies the frame `frame()` returns (changes with every new frame).
     pub fn frame_seq(&self) -> u64 {
         self.frame_seq
+    }
+
+    pub fn frame_ms(&self) -> Option<f64> {
+        self.frame.as_ref().map(|f| f.source_ms)
     }
 
     /// Asks for frames of exactly `w x h` for `clip_id` once the size has

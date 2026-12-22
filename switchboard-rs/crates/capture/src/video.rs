@@ -5,7 +5,7 @@
 
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -29,6 +29,7 @@ use crate::bitstream::{HevcHeaders, av1_temporal_unit, hevc_annexb_to_lengths};
 use crate::clock::{HNS_PER_SECOND, now_hns};
 use crate::gpu::Gpu;
 use crate::mf::{self, codec_bool, codec_u32, pack};
+use crate::mp4;
 use crate::ring::TrackRing;
 use crate::signal::{Event, Stop, Woke, wait_any};
 use crate::wgc::{Capture, CaptureShared};
@@ -72,9 +73,24 @@ pub struct VideoParams {
     pub seq: Vec<u8>,
 }
 
+impl VideoParams {
+    pub(crate) fn mp4_codec(&self) -> Option<mp4::Codec> {
+        let VideoParams { codec, width, height, vps, sps, pps, seq } = self.clone();
+        match codec {
+            VideoCodec::H264 if !sps.is_empty() && !pps.is_empty() => Some(mp4::Codec::H264 { width, height, sps, pps }),
+            VideoCodec::Hevc if !vps.is_empty() && !sps.is_empty() && !pps.is_empty() => {
+                Some(mp4::Codec::Hevc { width, height, vps, sps, pps })
+            }
+            VideoCodec::Av1 if !seq.is_empty() => Some(mp4::Codec::Av1 { width, height, seq }),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct VideoStats {
     pub encoded: AtomicU64,
+    pub alive_hns: AtomicI64,
     pub skipped: AtomicU64,
     /// Frames not submitted because every NV12 target was still held by the
     /// encoder, or the encoder did not ask for input before the next frame.
@@ -341,6 +357,7 @@ impl Pipeline {
             Ok(())
         };
         while !s.stop.is_set() {
+            s.stats.alive_hns.store(now_hns(), Ordering::Relaxed);
             if s.app.is_none() && s.capture.closed.load(Ordering::Relaxed) {
                 bail!("the captured display is no longer available");
             }

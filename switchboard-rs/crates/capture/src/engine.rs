@@ -156,7 +156,7 @@ const STALE_VIDEO_HNS: i64 = 3 * HNS_PER_SECOND;
 /// The session's cache directory, deleted when the engine and every worker
 /// thread have released it. A worker that outlives a stop therefore never
 /// has files deleted under it.
-struct SessionDir(PathBuf);
+pub(crate) struct SessionDir(PathBuf);
 
 impl Drop for SessionDir {
     fn drop(&mut self) {
@@ -332,9 +332,7 @@ impl Engine {
     fn start_on(cfg: &EngineConfig, display: &DisplayInfo, gpu: Gpu, codec: VideoCodec) -> Result<Engine> {
         let display = display.clone();
         let (width, height) = video::output_size(display.width, display.height, cfg.target_height);
-        let efficiency = if codec == VideoCodec::H264 { 1.0 } else { 0.7 };
-        let bitrate = ((width as f64 * height as f64 * cfg.fps as f64 * cfg.quality.bits_per_pixel() * efficiency) as u32)
-            .clamp(4_000_000, 80_000_000);
+        let bitrate = video_bitrate(cfg, (width, height), codec);
 
         let t0 = now_hns();
         std::fs::create_dir_all(&cfg.cache_dir)?;
@@ -592,6 +590,15 @@ impl Engine {
         true
     }
 
+    pub fn tap(&self) -> SessionTap {
+        SessionTap {
+            video: self.video_ring.clone(),
+            params: self.video_params.clone(),
+            audio: self.audio.iter().map(|a| (a.kind, a.ring.clone())).collect(),
+            _files: self.workers.session.clone(),
+        }
+    }
+
     pub fn live_info(&self) -> EngineInfo {
         let mut info = self.info.clone();
         if self.follows_chat_app() {
@@ -635,10 +642,12 @@ impl Engine {
         }
     }
 
-    /// How far the newest encoded video trails real time (since start while
-    /// nothing is encoded yet). A healthy pipeline stays within a frame or two.
+    /// How far the newest encoded video trails real time (a frame or two when
+    /// healthy). While nothing is encoded yet, how long the video thread has
+    /// been silent: a display that sends no frames is not a stuck encoder.
     pub fn video_lag(&self) -> Duration {
-        let mut newest = self.video_ring.newest_pts().unwrap_or(self.started_hns);
+        let alive = self.video_stats.alive_hns.load(Ordering::Relaxed).max(self.started_hns);
+        let mut newest = self.video_ring.newest_pts().unwrap_or(alive);
         if let Some(app) = &self.app {
             let Some(since) = app.recording_since() else { return Duration::ZERO };
             match self.video_ring.newest_pts() {
@@ -733,27 +742,12 @@ impl Engine {
         if vpk.is_empty() || !vpk[0].key {
             bail!("the replay buffer has no complete video yet");
         }
-        let params = self.video_params.lock().unwrap().clone();
-        let (width, height) = (params.width, params.height);
-        let video_codec = match params.codec {
-            VideoCodec::H264 if !params.sps.is_empty() && !params.pps.is_empty() => {
-                mp4::Codec::H264 { width, height, sps: params.sps, pps: params.pps }
-            }
-            VideoCodec::Hevc if !params.vps.is_empty() && !params.sps.is_empty() && !params.pps.is_empty() => {
-                mp4::Codec::Hevc { width, height, vps: params.vps, sps: params.sps, pps: params.pps }
-            }
-            VideoCodec::Av1 if !params.seq.is_empty() => mp4::Codec::Av1 { width, height, seq: params.seq },
-            _ => bail!("the encoder has not produced stream headers yet"),
+        let Some(video_codec) = self.video_params.lock().unwrap().mp4_codec() else {
+            bail!("the encoder has not produced stream headers yet");
         };
         let v_start = vpk[0].pts;
         let v_end = vpk.last().map(|p| p.pts + p.dur).unwrap();
 
-        const VIDEO_TS: u32 = 90_000;
-        let to_90k = |hns: i64| {
-            let num = hns as i128 * VIDEO_TS as i128;
-            let half = HNS_PER_SECOND as i128 / 2;
-            ((if num >= 0 { num + half } else { num - half }) / HNS_PER_SECOND as i128) as i64
-        };
         let mut tracks = Vec::new();
         let samples = vpk
             .iter()
@@ -783,12 +777,7 @@ impl Engine {
             let offset = ((pk[0].pts - v_start) as i128 * rate as i128 / HNS_PER_SECOND as i128) as i64;
             tracks.push(mp4::Track {
                 name: a.kind.label().into(),
-                codec: mp4::Codec::Aac {
-                    sample_rate: audio::SAMPLE_RATE,
-                    channels: audio::CHANNELS,
-                    asc: audio::audio_specific_config().to_vec(),
-                    bitrate: audio::AAC_BYTES_PER_SECOND * 8,
-                },
+                codec: aac_codec(),
                 timescale: audio::SAMPLE_RATE,
                 samples: pk.iter().map(|p| mp4::Sample { size: p.len, duration: 1024, key: true }).collect(),
                 start_offset: offset,
@@ -842,6 +831,30 @@ impl Drop for Engine {
     }
 }
 
+pub struct SessionTap {
+    pub(crate) video: Arc<TrackRing>,
+    pub(crate) params: Arc<Mutex<VideoParams>>,
+    pub(crate) audio: Vec<(TrackKind, Arc<TrackRing>)>,
+    _files: Arc<SessionDir>,
+}
+
+pub(crate) const VIDEO_TS: u32 = 90_000;
+
+pub(crate) fn to_90k(hns: i64) -> i64 {
+    let num = hns as i128 * VIDEO_TS as i128;
+    let half = HNS_PER_SECOND as i128 / 2;
+    ((if num >= 0 { num + half } else { num - half }) / HNS_PER_SECOND as i128) as i64
+}
+
+pub(crate) fn aac_codec() -> mp4::Codec {
+    mp4::Codec::Aac {
+        sample_rate: audio::SAMPLE_RATE,
+        channels: audio::CHANNELS,
+        asc: audio::audio_specific_config().to_vec(),
+        bitrate: audio::AAC_BYTES_PER_SECOND * 8,
+    }
+}
+
 fn lag_label(hns: i64) -> String {
     let s = hns / HNS_PER_SECOND;
     match s {
@@ -857,6 +870,16 @@ fn lag_label(hns: i64) -> String {
 fn audio_run_start(pk: &[Packet]) -> usize {
     const SLACK: i64 = 10 * 10_000; // 10 ms
     (1..pk.len()).rev().find(|&i| (pk[i].pts - (pk[i - 1].pts + pk[i - 1].dur)).abs() > SLACK).unwrap_or(0)
+}
+
+fn video_bitrate(cfg: &EngineConfig, (width, height): (u32, u32), codec: VideoCodec) -> u32 {
+    let efficiency = if codec == VideoCodec::H264 { 1.0 } else { 0.7 };
+    ((width as f64 * height as f64 * cfg.fps as f64 * cfg.quality.bits_per_pixel() * efficiency) as u32).clamp(4_000_000, 80_000_000)
+}
+
+pub fn bytes_per_hour(cfg: &EngineConfig, display: (i32, i32)) -> u64 {
+    let size = video::output_size(display.0, display.1, cfg.target_height);
+    video_bitrate(cfg, size, cfg.codec) as u64 / 8 * 3600
 }
 
 /// Removes cache directories left by earlier processes. This process's own
@@ -879,7 +902,11 @@ pub fn unique_clip_path(dir: &Path, source: &str) -> PathBuf {
     let mut candidate = dir.join(format!("{stem}.mp4"));
     let mut n = 2;
     // A leftover cursor track from a deleted clip is not overwritten either.
-    while candidate.exists() || cursor::cursor_track_path(&candidate).exists() {
+    let taken = |path: &Path| {
+        let busy = ["clip-writing", "cut-writing", "session-writing"].iter().any(|s| path.with_extension(format!("mp4.{s}")).exists());
+        busy || path.exists() || cursor::cursor_track_path(path).exists()
+    };
+    while taken(&candidate) {
         candidate = dir.join(format!("{stem}_{n}.mp4"));
         n += 1;
     }

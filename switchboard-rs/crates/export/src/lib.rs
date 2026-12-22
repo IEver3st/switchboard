@@ -15,6 +15,7 @@
 //! FFmpeg runs only while an export is active; cancellation kills it and
 //! removes partial output. All children sit in a kill-on-close job object.
 
+mod captions;
 mod ffmpeg;
 pub mod graph;
 #[cfg(test)]
@@ -78,6 +79,7 @@ pub struct ExportJob {
     pub sources: Vec<ClipSource>,
     pub music_path: Option<PathBuf>,
     pub target: SizeTarget,
+    pub fit_within: Option<(u32, u32)>,
     pub output: PathBuf,
 }
 
@@ -339,7 +341,7 @@ impl<'a> Ctx<'a> {
     }
 
     fn target(&self, video_kbps: Option<u32>) -> Result<Target> {
-        video_target(self.sources[0], self.job.project.canvas_size, video_kbps)
+        video_target(self.sources[0], self.job.project.canvas_size, video_kbps, self.job.fit_within)
     }
 
     fn plan(&self, kind: PlanKind, encoder: Encoder, steps: Vec<Step>, files: Vec<PlannedFile>) -> Plan {
@@ -389,8 +391,15 @@ impl<'a> Ctx<'a> {
         let advanced = graph::has_advanced_edits(seg.edits())
             || !matches!(target.canvas, Canvas::Original | Canvas::Vertical)
             || self.include_voice;
+        let mut files = Vec::new();
         let (filter, audio_map) = if advanced {
-            let v = graph::advanced_video_graph(src.width, src.height, seg, &target);
+            let captions = captions::ass(seg, target.width, target.height).map(|contents| {
+                let path = self.work_dir.join(format!("segment-{i:04}.captions.ass"));
+                let shown = path_arg(&path);
+                files.push(PlannedFile { path, contents });
+                shown
+            });
+            let v = graph::advanced_video_graph(src.width, src.height, seg, &target, captions.as_deref());
             let a = graph::advanced_audio_graph(seg, streams, src.mic_track, self.include_voice);
             (format!("{v};{a}"), "[aout]".to_string())
         } else {
@@ -404,7 +413,6 @@ impl<'a> Ctx<'a> {
                 }
             }
         };
-        let mut files = Vec::new();
         args.extend(["-filter_complex_threads".into(), "2".into()]);
         if filter.len() > INLINE_GRAPH_LIMIT {
             let path = self.work_dir.join(format!("segment-{i:04}.graph.txt"));
@@ -509,11 +517,21 @@ pub fn share_video_bounds(width: u32, height: u32, fps: f64, video_kbps: u32) ->
     Some(if height > width { (h, long) } else { (long, h) })
 }
 
-fn video_target(first: &ClipSource, canvas: Canvas, video_kbps: Option<u32>) -> Result<Target> {
+fn fitted((w, h): (u32, u32), within: Option<(u32, u32)>) -> (u32, u32) {
+    let Some((most_w, most_h)) = within else { return (w, h) };
+    let scale = (most_w as f64 / w as f64).min(most_h as f64 / h as f64);
+    if scale >= 1.0 {
+        return (w, h);
+    }
+    let even = |v: u32| ((v as f64 * scale / 2.0).round() as u32 * 2).max(2);
+    (even(w), even(h))
+}
+
+fn video_target(first: &ClipSource, canvas: Canvas, video_kbps: Option<u32>, fit_within: Option<(u32, u32)>) -> Result<Target> {
     if first.width == 0 || first.height == 0 {
         bail!("Video dimensions are unavailable for {}.", first.clip_id);
     }
-    let (w, h) = canvas_dimensions(first.width, first.height, canvas);
+    let (w, h) = fitted(canvas_dimensions(first.width, first.height, canvas), fit_within);
     let fps = if first.fps > 0.0 { first.fps.max(1.0) } else { 30.0 };
     let scale = video_kbps
         .and_then(|k| share_video_bounds(w, h, fps, k))

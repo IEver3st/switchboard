@@ -23,6 +23,12 @@ const HANDLE_W: f32 = 9.0;
 const HANDLE_REACH: f32 = 14.0;
 /// A dragged edge within this many pixels of the playhead snaps to it.
 const SNAP_PX: f32 = 8.0;
+const MOMENT_PX: f32 = 6.0;
+const CLOSEST_VIEW_MS: f64 = 2000.0;
+const STEPS: [f64; 17] = [
+    100.0, 250.0, 500.0, 1000.0, 2000.0, 5000.0, 10_000.0, 15_000.0, 30_000.0, 60_000.0, 120_000.0, 300_000.0, 600_000.0, 900_000.0, 1_800_000.0,
+    3_600_000.0, 7_200_000.0,
+];
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Drag {
@@ -85,6 +91,20 @@ impl Editor {
         if source_view(self) { self.playback.source_ms } else { self.playback.out_ms }
     }
 
+    fn closest_zoom(&self) -> f32 {
+        ((self.axis_len() / CLOSEST_VIEW_MS) as f32).max(32.0)
+    }
+
+    pub fn zoom_to(&mut self, zoom: f32) {
+        let total = self.axis_len();
+        let before = total / self.zoom as f64;
+        let playhead = self.playhead_axis();
+        self.zoom = zoom.clamp(1.0, self.closest_zoom());
+        let after = total / self.zoom as f64;
+        let anchor = if (self.view_start..=self.view_start + before).contains(&playhead) { playhead } else { self.view_start + before / 2.0 };
+        self.view_start = (anchor - (anchor - self.view_start) / before * after).max(0.0);
+    }
+
     pub fn timeline_ui(&mut self, ui: &mut Ui, rect: Rect) {
         let p = ui.painter_at(rect);
         p.rect_filled(rect, CornerRadius::same(R_OVERLAY), SURFACE_1);
@@ -105,10 +125,10 @@ impl Editor {
 
         // Ruler.
         let ruler = Rect::from_min_size(lanes_rect.min, vec2(lanes_rect.width(), RULER_H));
-        let step = [100.0, 250.0, 500.0, 1000.0, 2000.0, 5000.0, 10_000.0, 15_000.0, 30_000.0, 60_000.0]
+        let step = STEPS
             .into_iter()
             .find(|s| (*s / visible) as f32 * lanes_rect.width() >= 70.0)
-            .unwrap_or(120_000.0);
+            .unwrap_or(14_400_000.0);
         let mut t = (start / step).floor() * step;
         while t <= start + visible {
             let x = x_of(t, start);
@@ -135,7 +155,7 @@ impl Editor {
             let (scroll, ctrl, pointer) = ui.input(|i| (i.smooth_scroll_delta, i.modifiers.command, i.pointer.hover_pos()));
             if ctrl && scroll.y != 0.0 {
                 let anchor = pointer.map(|p| t_of(p.x, start)).unwrap_or(start);
-                let new_zoom = (self.zoom * if scroll.y > 0.0 { 1.15 } else { 1.0 / 1.15 }).clamp(1.0, 32.0);
+                let new_zoom = (self.zoom * if scroll.y > 0.0 { 1.15 } else { 1.0 / 1.15 }).clamp(1.0, self.closest_zoom());
                 let new_visible = total / new_zoom as f64;
                 let frac = (anchor - start) / visible;
                 self.zoom = new_zoom;
@@ -177,9 +197,9 @@ impl Editor {
             if let Some(tex) = self.thumbs.get(&s.clip_id) {
                 // Repeat the clip's thumbnail as a filmstrip.
                 let tw = VIDEO_H * 16.0 / 9.0;
-                let mut x = r.left();
+                let mut x = r.left() + ((vis.left() - r.left()) / tw).floor().max(0.0) * tw;
                 let pc = p.with_clip_rect(vis.shrink(1.0));
-                while x < r.right() {
+                while x < vis.right() {
                     let cell = Rect::from_min_size(pos2(x, r.top()), vec2(tw, VIDEO_H));
                     pc.image(*tex, cell, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::from_gray(150));
                     x += tw;
@@ -187,7 +207,10 @@ impl Editor {
             }
             let name = self.clip_titles.get(&s.clip_id).cloned().unwrap_or_else(|| s.clip_id.clone());
             let g = elided(ui, &name, font_strong(11.5), TEXT, (vis.width() - 44.0).max(10.0));
-            let d = p.layout_no_wrap(duration_label(s.duration_ms() as f64 / 1000.0), font(11.0), TEXT_SECONDARY);
+            let length = duration_label(s.duration_ms() as f64 / 1000.0);
+            let shared = segs.iter().filter(|o| o.clip_id == s.clip_id).count() > 1;
+            let detail = if shared { format!("{length} from {}", duration_label(s.trim_start_ms as f64 / 1000.0)) } else { length };
+            let d = p.layout_no_wrap(detail, font(11.0), TEXT_SECONDARY);
             let plate_w = (28.0 + g.size().x.max(d.size().x) + 8.0).min(vis.width() - 8.0);
             if plate_w > 24.0 {
                 let plate = Rect::from_min_size(vis.min + vec2(4.0, 4.0), vec2(plate_w, 36.0));
@@ -242,17 +265,21 @@ impl Editor {
                 let color = role_color(tr.role, t);
                 p.rect_filled(lane, CornerRadius::same(R_CONTROL), color.linear_multiply(0.08));
                 if let Some(w) = wave.as_ref().and_then(|w| w.get(t)) {
-                    let level = s.level(t) as f32;
-                    let buckets = w.len().max(1);
-                    let src_len = s.source_duration_ms as f64;
+                    let per_ms = w.len() as f64 / (s.source_duration_ms as f64).max(1.0);
+                    let px_ms = visible / (lanes_rect.width() - 12.0) as f64;
                     let x0 = lane.left().max(x_of(0.0, start));
                     let mut x = x0;
                     while x < lane.right() {
                         let tt = t_of(x, start);
-                        let src = if source_view(self) { tt } else { s.trim_start_ms as f64 + tt - starts[0] as f64 };
-                        if src >= 0.0 && src <= src_len {
-                            let bi = ((src / src_len) * buckets as f64) as usize;
-                            let amp = w[bi.min(buckets - 1)] * level.max(0.05);
+                        let at = if tt < 0.0 || tt > total {
+                            None
+                        } else if source_view(self) {
+                            Some((s, tt))
+                        } else {
+                            self.project().locate(tt).map(|(i, src, _)| (&segs[i], src))
+                        };
+                        if let Some((s, src)) = at {
+                            let amp = peak(w, src * per_ms, (src + px_ms) * per_ms) * (s.level(t) as f32).max(0.05);
                             let h = (amp * (LANE_H - 8.0)).max(1.0);
                             let trimmed = s.track_trim(t).is_some_and(|tr| src < tr.start_ms as f64 || src >= tr.end_ms as f64);
                             let c = if trimmed { color.linear_multiply(0.25) } else { color };
@@ -304,10 +331,32 @@ impl Editor {
             }
         }
 
+        let marks: Vec<(f32, f64, String)> = self
+            .moments
+            .list
+            .iter()
+            .filter(|_| self.project().is_clip_edit())
+            .filter_map(|m| Some((self.source_axis(m.offset_ms)?, &m.label)))
+            .map(|(at, label)| (x_of(at, start), at, label.clone()))
+            .filter(|(x, ..)| (lanes_rect.left()..=lanes_rect.right()).contains(x))
+            .collect();
+        let near = |pos: Pos2| marks.iter().filter(|m| (m.0 - pos.x).abs() <= MOMENT_PX).min_by(|a, b| (a.0 - pos.x).abs().total_cmp(&(b.0 - pos.x).abs()));
+        let pointed = hover_pos.filter(|q| ruler.contains(*q) && self.drag.is_none()).and_then(near);
+        for m in &marks {
+            let hot = pointed.is_some_and(|q| q.0 == m.0);
+            let (c, r) = (pos2(m.0, ruler.bottom() - 4.0), if hot { 6.0 } else { 4.5 });
+            p.vline(m.0, video.top()..=video.bottom(), Stroke::new(1.0, TEXT.gamma_multiply(if hot { 0.8 } else { 0.35 })));
+            let diamond = vec![c - vec2(0.0, r), c + vec2(r, 0.0), c + vec2(0.0, r), c - vec2(r, 0.0)];
+            p.add(egui::Shape::convex_polygon(diamond, TEXT, Stroke::new(1.0, SURFACE_1)));
+        }
+
         // Interaction: trim handles first, then scrubbing.
         let id = ui.id().with("timeline");
         let area = Rect::from_min_max(ruler.min, pos2(lanes_rect.right(), video.bottom()));
-        let resp = ui.interact(area, id, Sense::click_and_drag());
+        let mut resp = ui.interact(area, id, Sense::click_and_drag());
+        if let Some(m) = pointed {
+            resp = resp.on_hover_text_at_pointer(&m.2);
+        }
         let pointer = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.hover_pos()));
         // The edge nearest to `pos` within reach, if `pos` is on the video lane.
         let grab = |pos: Pos2| -> Option<(f32, Drag)> {
@@ -361,6 +410,9 @@ impl Editor {
             // The edge keeps the offset from where it was grabbed.
             let x = if trimming { pos.x + self.grab_dx } else { pos.x };
             let mut t = t_of(x, start).clamp(0.0, total);
+            if let Some(m) = Some(pos).filter(|q| resp.clicked() && ruler.contains(*q)).and_then(near) {
+                t = m.1;
+            }
             if trimming && !fine && (x - x_of(playhead, start)).abs() <= SNAP_PX {
                 t = playhead;
             }
@@ -421,8 +473,20 @@ impl Editor {
     }
 }
 
+pub(super) fn peak(wave: &[f32], from: f64, to: f64) -> f32 {
+    let Some(last) = wave.len().checked_sub(1) else { return 0.0 };
+    let first = (from.max(0.0) as usize).min(last);
+    let end = (to.ceil().max(0.0) as usize).clamp(first + 1, last + 1);
+    wave[first..end].iter().copied().fold(0.0, f32::max)
+}
+
 fn ruler_label(t: f64, step: f64) -> String {
     let s = t / 1000.0;
+    if s >= 3600.0 {
+        let whole = s as u64;
+        let label = format!("{}:{:02}:{:02}", whole / 3600, whole / 60 % 60, whole % 60);
+        return if step < 1000.0 { format!("{label}.{}", (s.fract() * 10.0) as u64) } else { label };
+    }
     if step < 1000.0 {
         format!("{}:{:04.1}", (s / 60.0) as u64, s % 60.0)
     } else {
