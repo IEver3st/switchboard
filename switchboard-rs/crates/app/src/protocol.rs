@@ -4,6 +4,7 @@
 use serde::{Deserialize, Serialize};
 use switchboard_capture::{AudioDevices, DisplayInfo, EngineInfo, EngineStatus, SavedClip};
 
+use crate::library_index::EventMarker;
 use crate::settings::Settings;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -12,6 +13,11 @@ pub enum Request {
     Subscribe,
     SaveClip,
     SetReplay { enabled: bool },
+    SetSession { enabled: bool },
+    MarkMoment,
+    SetMoments { file: String, events: Vec<EventMarker> },
+    CutClip { file: String, from_ms: i64, to_ms: i64, title: Option<String> },
+    CondenseSession { file: String, parts: Vec<SessionPart> },
     /// Turn the on-screen 9:16 framing guide on or off.
     SetGuide { enabled: bool },
     ApplySettings { settings: Settings },
@@ -30,6 +36,21 @@ pub enum Request {
     RestartService,
     OpenUi,
     Quit,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SessionPart {
+    pub from_ms: i64,
+    pub to_ms: i64,
+    pub title: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CondensedPart {
+    pub from_ms: i64,
+    pub file: String,
+    pub lead_ms: i64,
+    pub seconds: f32,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -57,6 +78,17 @@ pub enum FfmpegState {
     Failed { message: String },
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionState {
+    pub seconds: f64,
+    pub bytes: u64,
+    pub moments: u32,
+    pub free_bytes: u64,
+    pub finishing: bool,
+    pub waiting: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ServiceState {
     pub settings: Settings,
@@ -72,6 +104,16 @@ pub struct ServiceState {
     #[serde(default)]
     pub auto: Option<crate::auto::AutoStatus>,
     pub hotkey_error: Option<String>,
+    #[serde(default)]
+    pub record_hotkey_error: Option<String>,
+    #[serde(default)]
+    pub session: Option<SessionState>,
+    #[serde(default)]
+    pub session_hourly: Option<u64>,
+    #[serde(default)]
+    pub voice_ready: bool,
+    #[serde(default)]
+    pub voice_problem: Option<String>,
     /// Why the framing guide couldn't be shown, if it couldn't.
     #[serde(default)]
     pub guide_error: Option<String>,
@@ -96,6 +138,7 @@ pub enum Event {
     State { state: Box<ServiceState> },
     ClipSaved { clip: SavedClip },
     ClipFailed { message: String },
+    SessionCondensed { file: String, parts: Vec<CondensedPart>, problem: Option<String> },
     /// library.json changed; reload it.
     LibraryChanged,
     Focus,

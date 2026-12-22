@@ -64,6 +64,22 @@ pub(crate) fn find_app(key: &str) -> Option<AppWindow> {
     found.into_iter().filter(|w| w.key == key).min_by_key(|w| (w.minimized, -w.area))
 }
 
+pub fn app_open(key: &str) -> bool {
+    find_app(key).is_some()
+}
+
+pub fn app_running(key: &str) -> bool {
+    let mut found: Vec<AppWindow> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(collect_hidden_too), LPARAM(&mut found as *mut Vec<AppWindow> as isize));
+    }
+    found.iter().any(|w| w.key == key)
+}
+
+pub fn foreground_app() -> Option<AppWindow> {
+    unsafe { describe(windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow(), false) }
+}
+
 pub(crate) fn window_alive(hwnd: isize) -> bool {
     let h = HWND(hwnd as *mut core::ffi::c_void);
     unsafe { IsWindow(Some(h)).as_bool() && IsWindowVisible(h).as_bool() }
@@ -78,13 +94,19 @@ pub(crate) fn window_bounds(hwnd: isize) -> Option<RECT> {
 
 unsafe extern "system" fn collect(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let found = unsafe { &mut *(lparam.0 as *mut Vec<AppWindow>) };
-    if let Some(w) = unsafe { describe(hwnd) } {
+    if let Some(w) = unsafe { describe(hwnd, false) } {
         found.push(w);
     }
     true.into()
 }
 
-unsafe fn describe(hwnd: HWND) -> Option<AppWindow> {
+unsafe extern "system" fn collect_hidden_too(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let found = unsafe { &mut *(lparam.0 as *mut Vec<AppWindow>) };
+    found.extend(unsafe { describe(hwnd, true) });
+    true.into()
+}
+
+unsafe fn describe(hwnd: HWND, other_desktops: bool) -> Option<AppWindow> {
     unsafe {
         if !IsWindowVisible(hwnd).as_bool() || GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.0.is_null()) {
             return None;
@@ -94,7 +116,7 @@ unsafe fn describe(hwnd: HWND) -> Option<AppWindow> {
         }
         let mut cloaked = 0u32;
         let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut _, 4);
-        if cloaked != 0 {
+        if cloaked != 0 && !other_desktops {
             return None;
         }
         let len = GetWindowTextLengthW(hwnd);

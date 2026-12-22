@@ -2,7 +2,7 @@
 //! and the Win32 message loop they all need. Purely event driven.
 
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 use anyhow::Result;
@@ -18,6 +18,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostThreadMessageW, RegisterClassW, TranslateMessage, WM_APP, WM_DISPLAYCHANGE, WM_POWERBROADCAST, WNDCLASSW, WS_EX_TOOLWINDOW,
     WS_POPUP,
 };
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
+use windows::Win32::UI::WindowsAndMessaging::{EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS};
 use windows::core::w;
 
 use crate::guide::{Guide, WM_GUIDE_LAYOUT};
@@ -32,13 +34,34 @@ const WM_SET_HOTKEY: u32 = WM_APP + 2;
 const WM_TOAST: u32 = WM_APP + 3;
 const WM_QUIT_APP: u32 = WM_APP + 4;
 const WM_GUIDE: u32 = WM_APP + 5;
+const WM_WATCH_FOREGROUND: u32 = WM_APP + 7;
 
 static DISPLAY_TX: std::sync::OnceLock<mpsc::Sender<Msg>> = std::sync::OnceLock::new();
 
+#[derive(Clone, Default, PartialEq)]
+pub struct Shortcuts {
+    pub save: String,
+    pub record: String,
+}
+
+impl Shortcuts {
+    pub fn of(s: &Settings) -> Shortcuts {
+        Shortcuts { save: s.hotkey.clone(), record: s.record_hotkey.clone() }
+    }
+}
+
+#[derive(Default)]
+pub struct TrayState {
+    pub replay_on: bool,
+    pub recording: bool,
+    pub tooltip: String,
+    pub shortcuts: Shortcuts,
+}
+
 #[derive(Default)]
 struct Pending {
-    tray: Option<(bool, String, String)>,
-    hotkey: Option<String>,
+    tray: Option<TrayState>,
+    shortcuts: Option<Shortcuts>,
     toast: Option<(bool, String, String)>,
     guide: Option<(VerticalGuide, Option<String>)>,
 }
@@ -56,12 +79,12 @@ impl MainThread {
             let _ = PostThreadMessageW(self.tid, msg, WPARAM(0), LPARAM(0));
         }
     }
-    pub fn update_tray(&self, replay_on: bool, tooltip: String, hotkey: String) {
-        self.pending.lock().unwrap().tray = Some((replay_on, tooltip, hotkey));
+    pub fn update_tray(&self, state: TrayState) {
+        self.pending.lock().unwrap().tray = Some(state);
         self.post(WM_TRAY_UPDATE);
     }
-    pub fn set_hotkey(&self, hotkey: String) {
-        self.pending.lock().unwrap().hotkey = Some(hotkey);
+    pub fn set_shortcuts(&self, shortcuts: Shortcuts) {
+        self.pending.lock().unwrap().shortcuts = Some(shortcuts);
         self.post(WM_SET_HOTKEY);
     }
     pub fn toast(&self, ok: bool, title: String, detail: String) {
@@ -72,6 +95,11 @@ impl MainThread {
     pub fn set_guide(&self, guide: VerticalGuide, device: Option<String>) {
         self.pending.lock().unwrap().guide = Some((guide, device));
         self.post(WM_GUIDE);
+    }
+    pub fn watch_foreground(&self, on: bool) {
+        unsafe {
+            let _ = PostThreadMessageW(self.tid, WM_WATCH_FOREGROUND, WPARAM(on as usize), LPARAM(0));
+        }
     }
     pub fn quit(&self) {
         self.post(WM_QUIT_APP);
@@ -118,11 +146,12 @@ pub fn run(open_ui: bool, recovery: service::Recovery) -> Result<()> {
     // Tray icon and menu.
     let open_item = MenuItem::with_id("open", "Open Switchboard", true, None);
     let save_item = MenuItem::with_id("save", format!("Save clip\t{}", settings.hotkey), true, None);
+    let record_item = CheckMenuItem::with_id("record", format!("Record session\t{}", settings.record_hotkey), true, false, None);
     let replay_item = CheckMenuItem::with_id("replay", "Instant Replay", true, settings.replay_enabled, None);
     let guide_item = CheckMenuItem::with_id("guide", "Vertical guide (9:16)", true, settings.vertical_guide.enabled, None);
     let quit_item = MenuItem::with_id("quit", "Quit Switchboard", true, None);
     let menu = Menu::new();
-    menu.append_items(&[&open_item, &save_item, &replay_item, &guide_item, &PredefinedMenuItem::separator(), &quit_item])?;
+    menu.append_items(&[&open_item, &save_item, &record_item, &replay_item, &guide_item, &PredefinedMenuItem::separator(), &quit_item])?;
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false)
@@ -139,12 +168,15 @@ pub fn run(open_ui: bool, recovery: service::Recovery) -> Result<()> {
     let t = tx.clone();
     let replay_check = Arc::new(Mutex::new(settings.replay_enabled));
     let rc = replay_check.clone();
+    let record_check = Arc::new(Mutex::new(false));
+    let recording = record_check.clone();
     let guide_check = Arc::new(Mutex::new(settings.vertical_guide.enabled));
     let gc = guide_check.clone();
     MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
         let req = match e.id.as_ref() {
             "open" => Request::OpenUi,
             "save" => Request::SaveClip,
+            "record" => Request::SetSession { enabled: !*recording.lock().unwrap() },
             "replay" => {
                 let mut on = rc.lock().unwrap();
                 *on = !*on;
@@ -163,28 +195,31 @@ pub fn run(open_ui: bool, recovery: service::Recovery) -> Result<()> {
 
     // Global hotkey.
     let hotkeys = GlobalHotKeyManager::new()?;
-    let mut current: Option<HotKey> = None;
-    let register = |hk: &str, current: &mut Option<HotKey>| -> Option<String> {
-        if let Some(old) = current.take() {
+    let record_id = Arc::new(AtomicU32::new(0));
+    let mut current: Vec<HotKey> = Vec::new();
+    let id = record_id.clone();
+    let mut register_all = move |keys: &Shortcuts| -> Msg {
+        for old in current.drain(..) {
             let _ = hotkeys.unregister(old);
         }
-        match HotKey::from_str(hk) {
-            Ok(k) => match hotkeys.register(k) {
-                Ok(()) => {
-                    *current = Some(k);
-                    None
-                }
-                Err(e) => Some(format!("{hk} is in use by another app ({e})")),
-            },
-            Err(e) => Some(format!("{hk} is not a valid shortcut ({e})")),
+        id.store(0, Ordering::Relaxed);
+        let save = register(&hotkeys, &keys.save, &mut current);
+        let taken = HotKey::from_str(&keys.record).is_ok_and(|k| current.iter().any(|c| c.id() == k.id()));
+        let record = if taken {
+            Some(format!("{} already saves clips", keys.record))
+        } else {
+            register(&hotkeys, &keys.record, &mut current)
+        };
+        if record.is_none() && let Ok(k) = HotKey::from_str(&keys.record) {
+            id.store(k.id(), Ordering::Relaxed);
         }
+        Msg::HotkeyResult { save, record }
     };
-    let err = register(&settings.hotkey, &mut current);
-    let _ = tx.send(Msg::HotkeyResult(err));
+    let _ = tx.send(register_all(&Shortcuts::of(&settings)));
     let t = tx.clone();
     GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
         if e.state == HotKeyState::Pressed {
-            let _ = t.send(Msg::Hotkey);
+            let _ = t.send(if e.id == record_id.load(Ordering::Relaxed) { Msg::RecordHotkey } else { Msg::Hotkey });
         }
     }));
 
@@ -198,22 +233,31 @@ pub fn run(open_ui: bool, recovery: service::Recovery) -> Result<()> {
     let mut guide = Guide::default();
     let _ = DISPLAY_TX.set(tx.clone());
     let displays = display_watch();
+    let mut foreground: Option<HWINEVENTHOOK> = None;
     let mut msg = MSG::default();
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
         if msg.hwnd.is_invalid() {
             match msg.message {
                 WM_TRAY_UPDATE => {
-                    if let Some((on, tooltip, hk)) = main.pending.lock().unwrap().tray.take() {
-                        replay_item.set_checked(on);
-                        *replay_check.lock().unwrap() = on;
-                        save_item.set_text(format!("Save clip\t{hk}"));
-                        let _ = tray.set_tooltip(Some(tooltip));
+                    if let Some(s) = main.pending.lock().unwrap().tray.take() {
+                        replay_item.set_checked(s.replay_on);
+                        *replay_check.lock().unwrap() = s.replay_on;
+                        record_item.set_checked(s.recording);
+                        let was = std::mem::replace(&mut *record_check.lock().unwrap(), s.recording);
+                        if was != s.recording {
+                            let icon = if s.recording { recording_icon() } else { Icon::from_resource(1, Some((32, 32))).ok() };
+                            if let Some(icon) = icon {
+                                let _ = tray.set_icon(Some(icon));
+                            }
+                        }
+                        save_item.set_text(format!("Save clip\t{}", s.shortcuts.save));
+                        record_item.set_text(format!("Record session\t{}", s.shortcuts.record));
+                        let _ = tray.set_tooltip(Some(s.tooltip));
                     }
                 }
                 WM_SET_HOTKEY => {
-                    if let Some(hk) = main.pending.lock().unwrap().hotkey.take() {
-                        let err = register(&hk, &mut current);
-                        let _ = tx.send(Msg::HotkeyResult(err));
+                    if let Some(keys) = main.pending.lock().unwrap().shortcuts.take() {
+                        let _ = tx.send(register_all(&keys));
                     }
                 }
                 WM_TOAST => {
@@ -235,6 +279,14 @@ pub fn run(open_ui: bool, recovery: service::Recovery) -> Result<()> {
                         let _ = tx.send(Msg::GuideResult(Some(err)));
                     }
                 }
+                WM_WATCH_FOREGROUND => match (msg.wParam.0 != 0, foreground.take()) {
+                    (true, None) => foreground = foreground_watch(),
+                    (true, hook) => foreground = hook,
+                    (false, Some(hook)) => unsafe {
+                        let _ = UnhookWinEvent(hook);
+                    },
+                    (false, None) => {}
+                },
                 WM_QUIT_APP => unsafe { PostQuitMessage(0) },
                 _ => {}
             }
@@ -242,6 +294,11 @@ pub fn run(open_ui: bool, recovery: service::Recovery) -> Result<()> {
         unsafe {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        }
+    }
+    if let Some(hook) = foreground {
+        unsafe {
+            let _ = UnhookWinEvent(hook);
         }
     }
     if let Some(hwnd) = displays {
@@ -252,6 +309,35 @@ pub fn run(open_ui: bool, recovery: service::Recovery) -> Result<()> {
     drop(guide);
     drop(tray);
     Ok(())
+}
+
+fn register(hotkeys: &GlobalHotKeyManager, hk: &str, current: &mut Vec<HotKey>) -> Option<String> {
+    match HotKey::from_str(hk) {
+        Ok(k) => match hotkeys.register(k) {
+            Ok(()) => {
+                current.push(k);
+                None
+            }
+            Err(e) => Some(format!("{hk} is in use by another app ({e})")),
+        },
+        Err(e) => Some(format!("{hk} is not a valid shortcut ({e})")),
+    }
+}
+
+fn recording_icon() -> Option<Icon> {
+    let (mut rgba, w, h) = crate::ui::icon_rgba()?;
+    let (cx, cy, r) = (w as f32 * 0.72, h as f32 * 0.72, w as f32 * 0.28);
+    for y in 0..h {
+        for x in 0..w {
+            let d = ((x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2)).sqrt();
+            let cover = (r - d + 0.5).clamp(0.0, 1.0);
+            let px = &mut rgba[((y * w + x) * 4) as usize..][..4];
+            for (c, v) in px.iter_mut().zip([242.0, 72.0, 72.0, 255.0]) {
+                *c = (*c as f32 * (1.0 - cover) + v * cover).round() as u8;
+            }
+        }
+    }
+    Icon::from_rgba(rgba, w, h).ok()
 }
 
 const RESTART_WINDOW: std::time::Duration = std::time::Duration::from_secs(600);
@@ -288,7 +374,7 @@ fn supervise(
         if restarts.len() > MAX_RESTARTS {
             switchboard_log::log!("service stopped after {} restarts in {:?}", MAX_RESTARTS, RESTART_WINDOW);
             main.toast(false, "Instant Replay stopped".into(), "It kept running into a problem. Restart Switchboard, and see Settings > Diagnostics.".into());
-            main.update_tray(false, "Switchboard \u{b7} Instant Replay stopped after a problem".into(), String::new());
+            main.update_tray(TrayState { tooltip: "Switchboard \u{b7} Instant Replay stopped after a problem".into(), ..Default::default() });
             for msg in rx.iter() {
                 if let Msg::Request { req: Request::Quit, .. } = msg {
                     main.quit();
@@ -299,6 +385,18 @@ fn supervise(
         }
         switchboard_log::log!("restarting the service after a panic");
         main.toast(false, "Switchboard recovered from a problem".into(), "Instant Replay restarted. Details are in Settings > Diagnostics.".into());
+    }
+}
+
+fn foreground_watch() -> Option<HWINEVENTHOOK> {
+    let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+    let hook = unsafe { SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(foreground_proc), 0, 0, flags) };
+    (!hook.is_invalid()).then_some(hook)
+}
+
+unsafe extern "system" fn foreground_proc(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
+    if let Some(tx) = DISPLAY_TX.get() {
+        let _ = tx.send(Msg::ForegroundChanged);
     }
 }
 

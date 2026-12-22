@@ -73,6 +73,20 @@ pub(super) fn menu(ui: &mut Ui, s: &mut Settings, st: &ServiceState, apps: &mut 
     }
 }
 
+pub(super) fn pick_app(ui: &mut Ui, apps: &mut Apps, chosen: &[AppChoice]) -> Option<AppChoice> {
+    let mut picked = None;
+    let open: Vec<AppWindow> = apps.list().iter().filter(|w| !chosen.iter().any(|c| c.key == w.key)).cloned().collect();
+    for w in &open {
+        if ui.selectable_label(false, short(&w.title)).on_hover_text(format!("{}.exe", w.exe)).clicked() {
+            picked = Some(AppChoice { key: w.key.clone(), name: w.title.clone() });
+        }
+    }
+    if open.is_empty() {
+        ui.label(RichText::new("Open the game first, then pick it here").font(font(12.5)).color(TEXT_MUTED));
+    }
+    picked
+}
+
 fn heading(ui: &mut Ui, text: &str) {
     ui.label(RichText::new(text).font(font_strong(11.5)).color(TEXT_MUTED));
 }

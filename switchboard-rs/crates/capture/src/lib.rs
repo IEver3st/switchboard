@@ -12,19 +12,21 @@ pub mod gpu;
 mod mf;
 pub mod mp4;
 mod ring;
+pub mod session;
 mod signal;
 mod snapshot;
 mod tonemap;
 mod video;
 mod wgc;
 
-pub use apps::{AppChoice, AppStatus, AppWindow, app_key, app_windows};
+pub use apps::{AppChoice, AppStatus, AppWindow, app_key, app_open, app_running, app_windows, foreground_app};
 pub use audio::{AudioDevice, AudioDevices, TrackKind, list_audio_devices};
 pub use cursor::cursor_track_path;
 pub use engine::{
-    Engine, EngineConfig, EngineInfo, EngineStatus, Quality, SavedClip, TrackStatus, find_chat_app,
+    Engine, EngineConfig, EngineInfo, EngineStatus, Quality, SavedClip, SessionTap, TrackStatus, bytes_per_hour, find_chat_app,
     foreground_app_name, recordable_codecs, unique_clip_path,
 };
+pub use session::{FinishedSession, Moment, SessionEnd, SessionRecorder, SessionStatus};
 pub use video::VideoCodec;
 pub use gpu::{DisplayInfo, list_displays};
 

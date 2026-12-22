@@ -6,7 +6,7 @@ use egui::{Align, Align2, Color32, CornerRadius, Frame, Layout, Margin, Rect, Ri
 use switchboard_capture::TrackKind;
 
 use super::App;
-use super::library::{DateFilter, Filters, SourceFilter, Sort, View, duration_label};
+use super::library::{DateFilter, Filters, SourceFilter, Sort, View, bytes_label, duration_label};
 use super::link::Conn;
 use super::theme::*;
 use super::widgets::{self, Kind, button, combo, icon, icon_button, keycaps, level_bar, toggle};
@@ -52,6 +52,7 @@ impl App {
                 self.stale_service_strip(ui);
                 self.update_ready_strip(ui);
                 self.new_auto_clips(ui);
+                self.vertical_progress(ui);
             }
         });
         ui.add_space(6.0);
@@ -130,7 +131,9 @@ impl App {
                     ui.painter().circle_filled(caps.rect.right_top() + vec2(2.0, -1.0), 4.0, WARNING);
                     caps.on_hover_text(format!("Shortcut unavailable: {err}"));
                 }
-                ui.label(RichText::new("saves the replay").font(font(12.5)).color(TEXT_DESCRIPTION));
+                if ui.available_width() > 560.0 {
+                    ui.label(RichText::new("saves the replay").font(font(12.5)).color(TEXT_DESCRIPTION));
+                }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(super::chrome::BUTTONS_W - GUTTER + 8.0);
@@ -141,9 +144,18 @@ impl App {
                 ui.add_space(4.0);
                 let saving = self.state.as_ref().is_some_and(|s| s.saving);
                 let app = self.state.as_ref().and_then(|s| s.status.as_ref()).and_then(|st| st.app.clone()).filter(|a| !a.recording && !a.recent);
-                let can_save = rec == Recorder::Running && !saving && app.is_none();
-                let label = if saving { "Saving\u{2026}" } else { "Save clip" };
+                let session = self.state.as_ref().and_then(|s| s.session.clone()).filter(|s| !s.finishing);
+                let mark_only = session.is_some() && rec == Recorder::Off;
+                let can_save = mark_only || rec == Recorder::Running && !saving && app.is_none();
+                let label = if mark_only {
+                    "Mark moment"
+                } else if saving {
+                    "Saving\u{2026}"
+                } else {
+                    "Save clip"
+                };
                 let hint = match (rec, &self.state) {
+                    _ if mark_only => "Mark this moment in the session".into(),
                     (Recorder::Running, Some(_)) if app.is_some() => {
                         let a = app.as_ref().unwrap();
                         a.problem.clone().unwrap_or_else(|| format!("Clips start once {} is open", super::sources::short(&a.name)))
@@ -152,10 +164,66 @@ impl App {
                     _ => "Turn on Instant Replay to save clips".into(),
                 };
                 if button(ui, Kind::Primary, None, label, can_save).on_hover_text(hint).clicked() {
-                    self.link.send(Request::SaveClip);
+                    self.link.send(if mark_only { Request::MarkMoment } else { Request::SaveClip });
                 }
+                self.record_button(ui);
             });
         });
+    }
+
+    fn record_button(&mut self, ui: &mut Ui) {
+        let Some(state) = self.state.clone().filter(|_| self.conn() == Conn::Connected || self.review_state.is_some()) else { return };
+        let session = state.session.clone();
+        let finishing = session.as_ref().is_some_and(|s| s.finishing);
+        let (label, dot) = match &session {
+            None => ("Record".to_string(), DANGER),
+            Some(s) if s.finishing => ("Saving\u{2026}".into(), TEXT_MUTED),
+            Some(s) => (clock(s.seconds), if s.waiting.is_some() { WARNING } else { DANGER }),
+        };
+        let recording = session.is_some() && !finishing;
+        let text_font = if recording { font_mono(13.0) } else { font(13.0) };
+        let galley = ui.painter().layout_no_wrap(label.clone(), text_font, if finishing { TEXT_MUTED } else { TEXT });
+        let sense = if finishing { Sense::hover() } else { Sense::click() };
+        let (rect, response) = ui.allocate_exact_size(vec2(galley.size().x + 38.0, 30.0), sense);
+        let name = if recording { format!("Stop recording, {label}") } else { "Record a session".to_string() };
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, !finishing, &name));
+        let hovered = response.hovered() && !finishing;
+        let fill = match (recording, hovered) {
+            (true, true) => tint(DANGER, 0.30),
+            (true, false) => tint(DANGER, 0.20),
+            (false, true) => HOVER,
+            (false, false) => INTERACTIVE,
+        };
+        let p = ui.painter();
+        p.rect_filled(rect, CornerRadius::same(R_CONTROL), fill);
+        let mark = pos2(rect.left() + 16.0, rect.center().y);
+        if recording && hovered {
+            p.rect_filled(Rect::from_center_size(mark, vec2(9.0, 9.0)), CornerRadius::same(2), TEXT);
+        } else {
+            p.circle_filled(mark, 5.0, dot);
+        }
+        p.galley(pos2(rect.left() + 28.0, rect.center().y - galley.size().y / 2.0), galley, TEXT);
+        widgets::focus_ring(ui, &response, R_CONTROL);
+        let key = &state.settings.record_hotkey;
+        let shortcut = state.record_hotkey_error.as_ref().map_or_else(|| key.clone(), |e| format!("shortcut unavailable: {e}"));
+        let tip = match &session {
+            None => format!("Record the whole session, then cut out the good parts ({shortcut})"),
+            Some(s) if s.finishing => "Finishing the session file".into(),
+            Some(s) => {
+                let mut lines = vec![format!("Stop recording ({shortcut})")];
+                lines.extend(s.waiting.clone());
+                let moments = if s.moments == 1 { "1 moment".to_string() } else { format!("{} moments", s.moments) };
+                lines.push(format!("{} so far \u{b7} {moments}", bytes_label(s.bytes)));
+                if s.seconds > 20.0 && s.bytes > 0 {
+                    let left = s.free_bytes.saturating_sub(2 << 30) as f64 / (s.bytes as f64 / s.seconds);
+                    lines.push(format!("Room for about {} more", hours(left)));
+                }
+                lines.join("\n")
+            }
+        };
+        if response.on_hover_text(tip).clicked() {
+            self.link.send(Request::SetSession { enabled: session.is_none() });
+        }
     }
 
     /// "● Ready" with live track levels; opens the replay panel.
@@ -341,7 +409,7 @@ impl App {
                 widgets::segmented_wide(
                     ui,
                     &mut f.source,
-                    &[(SourceFilter::All, "All"), (SourceFilter::Manual, "Manual"), (SourceFilter::Auto, "Auto capture")],
+                    &[(SourceFilter::All, "All"), (SourceFilter::Manual, "Manual"), (SourceFilter::Auto, "Auto"), (SourceFilter::Sessions, "Sessions")],
                     "Source",
                     field_w,
                 );
@@ -541,6 +609,25 @@ impl App {
             self.popover = false;
         }
     }
+}
+
+fn clock(seconds: f64) -> String {
+    let s = seconds.max(0.0) as u64;
+    format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+}
+
+fn hours(seconds: f64) -> String {
+    let minutes = (seconds / 60.0) as u64;
+    match minutes {
+        0..=1 => "a minute".into(),
+        2..=119 => format!("{minutes} minutes"),
+        _ => format!("{} hours", minutes / 60),
+    }
+}
+
+fn tint(color: Color32, amount: f32) -> Color32 {
+    let mix = |c: u8, b: u8| (b as f32 + (c as f32 - b as f32) * amount).round() as u8;
+    Color32::from_rgb(mix(color.r(), BACKGROUND.r()), mix(color.g(), BACKGROUND.g()), mix(color.b(), BACKGROUND.b()))
 }
 
 fn popover_meter(ui: &mut Ui, name: &str, color: Color32, level: f32, right: &str) -> egui::Response {

@@ -8,12 +8,13 @@
 //! shaped with exponent 0.58, matching the Electron app.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Result, anyhow};
 use windows::Win32::Media::MediaFoundation::*;
 
 use crate::mf::{self, HNS_PER_MS};
-use crate::mp4;
+use crate::{aac, mp4};
 
 pub const SHAPE_EXPONENT: f32 = 0.58;
 
@@ -74,9 +75,15 @@ impl Peaks {
     }
 }
 
-pub fn waveforms(path: &Path, buckets: usize) -> Result<Vec<Vec<f32>>> {
-    let movie = mp4::parse_file(path).ok();
+pub fn waveforms(path: &Path, buckets: impl Fn(f64) -> usize, cancel: &AtomicBool) -> Result<Vec<Vec<f32>>> {
     mf::init_thread();
+    let direct = mp4::aac_tracks(path).and_then(|(movie, tracks)| indexed_waveforms(path, &movie, &tracks, &buckets, cancel));
+    match direct {
+        Ok(waves) => return Ok(waves),
+        Err(e) if cancel.load(Ordering::Relaxed) => return Err(e),
+        Err(_) => {}
+    }
+    let movie = mp4::parse_file(path).ok();
     // Stream layout and duration come from MF so non-MP4 inputs work too.
     let (streams, duration_ms) = {
         // In MediaInfo::tracks order.
@@ -90,6 +97,7 @@ pub fn waveforms(path: &Path, buckets: usize) -> Result<Vec<Vec<f32>>> {
             .unwrap_or(0.0);
         (streams, duration)
     };
+    let buckets = buckets(duration_ms);
     if streams.is_empty() || buckets == 0 {
         return Ok(vec![Vec::new(); streams.len()]);
     }
@@ -99,7 +107,7 @@ pub fn waveforms(path: &Path, buckets: usize) -> Result<Vec<Vec<f32>>> {
         let peaks: Result<Vec<Vec<f32>>> = std::thread::scope(|scope| {
             let handles: Vec<_> = group
                 .iter()
-                .map(|s| scope.spawn(move || track_peaks(path, s.index, buckets, duration_ms)))
+                .map(|s| scope.spawn(move || track_peaks(path, s.index, buckets, duration_ms, cancel)))
                 .collect();
             handles
                 .into_iter()
@@ -111,10 +119,51 @@ pub fn waveforms(path: &Path, buckets: usize) -> Result<Vec<Vec<f32>>> {
     Ok(out)
 }
 
+fn indexed_waveforms(
+    path: &Path,
+    movie: &mp4::Movie,
+    tracks: &[mp4::AacTrack],
+    buckets: &impl Fn(f64) -> usize,
+    cancel: &AtomicBool,
+) -> Result<Vec<Vec<f32>>> {
+    let duration_ms = movie.duration_ms() as f64;
+    let n = buckets(duration_ms);
+    if n == 0 || duration_ms <= 0.0 {
+        return Err(anyhow!("no timeline"));
+    }
+    let threads = std::thread::available_parallelism().map_or(2, |c| c.get() / 2).clamp(1, 12);
+    let each = (threads / tracks.len().max(1)).max(1);
+    std::thread::scope(|scope| {
+        let running: Vec<Vec<_>> = tracks
+            .iter()
+            .map(|t| {
+                aac::parts(t, each)
+                    .into_iter()
+                    .map(|range| {
+                        let peaks = Peaks::new(n, duration_ms, t.rate);
+                        scope.spawn(move || aac::decode(path, t, range, cancel, peaks, |p, at, pcm, channels| p.add(at, pcm, channels)))
+                    })
+                    .collect()
+            })
+            .collect();
+        running
+            .into_iter()
+            .map(|parts| {
+                let mut whole = Peaks { peaks: vec![0.0; n], total_frames: 1.0 };
+                for part in parts {
+                    let part = part.join().map_err(|_| anyhow!("waveform worker failed"))??;
+                    whole.peaks.iter_mut().zip(part.peaks).for_each(|(a, b)| *a = a.max(b));
+                }
+                Ok(whole.shaped())
+            })
+            .collect()
+    })
+}
+
 /// Most audio tracks of one clip decoded at once (recorder clips have three).
 const PARALLEL_TRACKS: usize = 4;
 
-fn track_peaks(path: &Path, stream: u32, buckets: usize, duration_ms: f64) -> Result<Vec<f32>> {
+fn track_peaks(path: &Path, stream: u32, buckets: usize, duration_ms: f64, cancel: &AtomicBool) -> Result<Vec<f32>> {
     mf::init_thread();
     let reader = mf::open_reader(path, None)?;
     let (rate, channels) = unsafe {
@@ -132,6 +181,9 @@ fn track_peaks(path: &Path, stream: u32, buckets: usize, duration_ms: f64) -> Re
     let mut peaks = Peaks::new(buckets, duration_ms, rate);
     let mut scratch = Vec::new();
     loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(anyhow!("cancelled"));
+        }
         let r = mf::read(&reader, stream)?;
         if let Some(sample) = &r.sample {
             let time = unsafe { sample.GetSampleTime() }.unwrap_or(r.time_hns);

@@ -5,7 +5,7 @@
 
 use switchboard_project::{
     AudioAutomation, Canvas, FramingMode, FramingBackground, GainPoint, Interpolation, MuteRange, Music, OverlayKind,
-    Segment, TextSize, VideoEdits, edited_duration_ms, moving_duration_ms, speed_at, title_overlay,
+    Segment, VideoEdits, edited_duration_ms, framing_at, framing_geometry, moving_duration_ms, overlay_text_size, speed_at, title_overlay,
 };
 
 /// Output frame target shared by every segment of one export.
@@ -65,6 +65,7 @@ pub fn has_advanced_edits(edits: Option<&VideoEdits>) -> bool {
         e.text.as_ref().is_some_and(|t| !t.content.is_empty())
             || e.framing.is_some()
             || !e.overlays.is_empty()
+            || e.captions.as_ref().is_some_and(|c| !c.lines.is_empty())
             || !e.speed_points.is_empty()
             || !e.freezes.is_empty()
             || !e.audio_automation.is_empty()
@@ -206,17 +207,20 @@ pub fn font_file() -> String {
 /// Advanced video graph: framing keyframes (zoompan), blur background,
 /// overlays, and speed ramps/freezes as a PTS expression. `[0:v:0]` must be
 /// seeked to the segment's trim start.
-pub fn advanced_video_graph(source_w: u32, source_h: u32, seg: &Segment, target: &Target) -> String {
+pub fn advanced_video_graph(source_w: u32, source_h: u32, seg: &Segment, target: &Target, captions: Option<&str>) -> String {
     let edits = seg.edits();
     let start = seg.trim_start_ms as f64;
-    let (w, h) = (target.width as f64, target.height as f64);
+    let (w, full_h) = (target.width as f64, target.height as f64);
+    let facecam = edits.and_then(|e| e.framing.as_ref()).and_then(|f| f.facecam);
+    let split = facecam.map_or(0.0, |f| even(full_h * f.share) as f64);
+    let h = full_h - split;
     let ratio = w / h;
     let (sw, sh) = (even(source_w as f64) as f64, even(source_h as f64) as f64);
     let pw = even(sw.max(sh * ratio)) as f64;
     let ph = even(sh.max(sw / ratio)) as f64;
     let (pad_x, pad_y) = ((pw - sw) / 2.0, (ph - sh) / 2.0);
     let framing = edits.and_then(|e| e.framing.as_ref());
-    let mode = framing.map(|f| f.mode).unwrap_or(if target.canvas == Canvas::Original { FramingMode::Fit } else { FramingMode::Fill });
+    let mode = framing.map(|f| if facecam.is_some() { FramingMode::Fill } else { f.mode }).unwrap_or(if target.canvas == Canvas::Original { FramingMode::Fit } else { FramingMode::Fill });
     let keys = framing.map(|f| f.keyframes.as_slice()).unwrap_or(&[]);
     let var = format!("(in_time+{})", secs(start));
     let series = |f: fn(&switchboard_project::FramingKeyframe) -> f64| -> Vec<Point> {
@@ -230,12 +234,51 @@ pub fn advanced_video_graph(source_w: u32, source_h: u32, seg: &Segment, target:
     let mut look = vec!["setpts=PTS-STARTPTS".to_string(), format!("scale={sw}:{sh}"), "setsar=1".into()];
     look.extend(look_filters(edits, num));
     let mut filters = vec![format!("[0:v:0]{}[picture]", look.join(","))];
-    if mode == FramingMode::Fill {
+    let still = keys.len() <= 1;
+    let key = framing_at(start, edits);
+    let source = if let Some(f) = facecam {
+        let (cx, cy, cw, ch) = f.crop((sw, sh), (w, full_h));
+        let cx = if edits.is_some_and(|e| e.flip_horizontal.unwrap_or(false)) { sw - cx - cw } else { cx };
+        filters.push("[picture]split[game][cam]".into());
         filters.push(format!(
-            "[picture]zoompan=z='{zoom}':x='(iw-iw/zoom)*({x})':y='(ih-ih/zoom)*({y})':d=1:s={sw}x{sh}:fps={fps},scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}:x='(iw-ow)*({xt})':y='(ih-oh)*({yt})',setsar=1[framed]",
+            "[cam]crop={}:{}:{}:{},scale={w}:{split}:flags=lanczos,setsar=1,fps={fps}[face]",
+            even(cw),
+            even(ch),
+            num(cx.floor()),
+            num(cy.floor())
+        ));
+        "game"
+    } else {
+        "picture"
+    };
+    if mode == FramingMode::Fill && still {
+        let g = framing_geometry(sw, sh, w, h, &key, mode);
+        let k = g.width / sw;
+        let (cw, ch) = ((w / k).min(sw), (h / k).min(sh));
+        filters.push(format!(
+            "[{source}]crop={}:{}:{}:{},scale={w}:{h}:flags=lanczos,setsar=1,fps={fps}[framed]",
+            even(cw),
+            even(ch),
+            num((-g.x / k).clamp(0.0, sw - cw).floor()),
+            num((-g.y / k).clamp(0.0, sh - ch).floor())
+        ));
+    } else if mode == FramingMode::Fill {
+        filters.push(format!(
+            "[{source}]zoompan=z='{zoom}':x='(iw-iw/zoom)*({x})':y='(ih-ih/zoom)*({y})':d=1:s={sw}x{sh}:fps={fps},scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}:x='(iw-ow)*({xt})':y='(ih-oh)*({yt})',setsar=1[framed]",
             xt = x.replace("in_time", "t"),
             yt = y.replace("in_time", "t"),
         ));
+    } else if still && key.zoom == 1.0 && framing.is_some_and(|f| f.background == FramingBackground::Blur) {
+        let g = framing_geometry(sw, sh, w, h, &key, mode);
+        let (bw, bh) = (even(w / 2.0), even(h / 2.0));
+        let sigma = (ph * 0.02).clamp(3.0, 64.0) * bh as f64 / ph;
+        filters.push(format!("[{source}]fps={fps},split[foreground][background]"));
+        filters.push(format!(
+            "[background]scale={bw}:{bh}:force_original_aspect_ratio=increase,crop={bw}:{bh},gblur=sigma={},scale={w}:{h},setsar=1[blurred]",
+            num(sigma)
+        ));
+        filters.push(format!("[foreground]scale={}:{}:flags=lanczos,setsar=1[fitted]", even(g.width), even(g.height)));
+        filters.push(format!("[blurred][fitted]overlay=x={}:y={}[framed]", num(g.x.round()), num(g.y.round())));
     } else {
         if framing.is_some_and(|f| f.background == FramingBackground::Blur) {
             filters.push("[picture]split[foreground][background]".into());
@@ -247,18 +290,39 @@ pub fn advanced_video_graph(source_w: u32, source_h: u32, seg: &Segment, target:
         } else {
             filters.push(format!("[picture]pad={pw}:{ph}:{}:{}:color=black[padded]", num(pad_x), num(pad_y)));
         }
-        filters.push(format!(
+        if still {
+            let (cw, ch) = (pw / key.zoom, ph / key.zoom);
+            let cut = if key.zoom > 1.0 {
+                format!(
+                    "crop={}:{}:{}:{},",
+                    even(cw),
+                    even(ch),
+                    num((pad_x + (sw - cw) * key.x).clamp(0.0, pw - cw).floor()),
+                    num((pad_y + (sh - ch) * key.y).clamp(0.0, ph - ch).floor())
+                )
+            } else {
+                String::new()
+            };
+            filters.push(format!("[padded]{cut}scale={w}:{h}:flags=lanczos,setsar=1,fps={fps}[framed]"));
+        } else {
+            filters.push(format!(
             "[padded]zoompan=z='{zoom}':x='{px}+({sw}-iw/zoom)*({x})':y='{py}+({sh}-ih/zoom)*({y})':d=1:s={w}x{h}:fps={fps},setsar=1[framed]",
             px = num(pad_x),
             py = num(pad_y),
-        ));
+            ));
+        }
     }
+    let h = full_h;
 
     let mut overlays = edits.map(|e| e.overlays.clone()).unwrap_or_default();
     if let Some(t) = edits.and_then(|e| e.text.as_ref()).filter(|t| !t.content.is_empty()) {
         overlays.insert(0, title_overlay(t, w, h));
     }
     let mut label = "framed".to_string();
+    if facecam.is_some() {
+        filters.push("[face][framed]vstack=inputs=2[stacked]".into());
+        label = "stacked".into();
+    }
     for (i, item) in overlays.iter().enumerate() {
         if item.end_ms as f64 <= start || item.start_ms >= seg.trim_end_ms {
             continue;
@@ -270,13 +334,7 @@ pub fn advanced_video_graph(source_w: u32, source_h: u32, seg: &Segment, target:
         match item.kind {
             OverlayKind::Text => {
                 let Some(content) = item.content.as_deref().filter(|c| !c.is_empty()) else { continue };
-                let lines: Vec<&str> = content.split('\n').collect();
-                let longest = lines.iter().map(|l| l.chars().count()).max().unwrap_or(1).max(1) as f64;
-                let fraction = item.size.unwrap_or(TextSize::Medium).fraction();
-                let size = (h * fraction)
-                    .min(item.width * w / (longest * 0.65))
-                    .min(item.height * h / (lines.len().max(1) as f64 * 1.2))
-                    .max(1.0);
+                let size = overlay_text_size(item, w, h);
                 filters.push(format!(
                     "[{label}]drawtext=fontfile={}:text={}:expansion=none:fontsize={}:fontcolor=white:box=1:boxcolor=black@0.55:boxborderw=6:x={}-text_w/2:y={}:enable='{enabled}'[{out}]",
                     filter_value(&font_file()),
@@ -307,6 +365,10 @@ pub fn advanced_video_graph(source_w: u32, source_h: u32, seg: &Segment, target:
             }
         }
         label = out;
+    }
+    if let Some(path) = captions {
+        filters.push(format!("[{label}]ass=filename={}[captioned]", filter_value(&path.replace('\\', "/"))));
+        label = "captioned".into();
     }
     let duration = secs(edited_duration_ms(seg.trim_start_ms, seg.trim_end_ms, edits) as f64);
     let timing = edited_pts_expression(seg.trim_start_ms, seg.trim_end_ms, edits, &format!("(T+{})", secs(start)));

@@ -193,6 +193,16 @@ pub fn montage_size_choices(duration_ms: i64) -> [u64; 3] {
 }
 
 /// The legacy single title as a positioned text overlay.
+pub fn overlay_text_size(o: &Overlay, width: f64, height: f64) -> f64 {
+    let content = o.content.as_deref().unwrap_or_default();
+    let longest = content.split('\n').map(|l| l.chars().count()).max().unwrap_or(1).max(1) as f64;
+    let rows = content.split('\n').count().max(1) as f64;
+    (height * o.size.unwrap_or_default().fraction())
+        .min(o.width * width / (longest * 0.65))
+        .min(o.height * height / (rows * 1.2))
+        .max(1.0)
+}
+
 pub fn title_overlay(t: &Title, width: f64, height: f64) -> Overlay {
     let lines: Vec<&str> = t.content.split('\n').collect();
     let longest = lines.iter().map(|l| l.chars().count()).max().unwrap_or(1).max(1) as f64;

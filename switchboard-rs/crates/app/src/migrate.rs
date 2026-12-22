@@ -340,6 +340,7 @@ pub fn uninstall() -> Result<()> {
     }
     let _ = set_autostart(false);
     crate::ffmpeg_setup::remove();
+    crate::packs::remove();
     for folder in [Folder::Programs, Folder::Desktop] {
         if let Some(dir) = known_folder(folder) {
             let _ = std::fs::remove_file(dir.join(SHORTCUT));

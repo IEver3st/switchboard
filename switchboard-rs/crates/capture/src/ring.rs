@@ -46,6 +46,7 @@ struct Index {
     /// First segment id each live save still needs.
     pins: Vec<u64>,
     bytes: u64,
+    evicted: u64,
 }
 
 #[derive(Default)]
@@ -76,7 +77,7 @@ impl TrackRing {
             prefix: prefix.to_string(),
             retain_hns,
             max_bytes,
-            index: Mutex::new(Index { packets: VecDeque::new(), segments: VecDeque::new(), pins: Vec::new(), bytes: 0 }),
+            index: Mutex::new(Index { packets: VecDeque::new(), segments: VecDeque::new(), pins: Vec::new(), bytes: 0, evicted: 0 }),
             counters: RingCounters::default(),
         })
     }
@@ -119,6 +120,24 @@ impl TrackRing {
         let packets: Vec<Packet> = ix.packets.iter().skip(start).take_while(|p| p.pts <= to).copied().collect();
         let pin = self.pin_locked(&mut ix, &packets);
         (packets, pin)
+    }
+
+    pub fn next_index(&self) -> u64 {
+        let ix = self.index.lock().unwrap();
+        ix.evicted + ix.packets.len() as u64
+    }
+
+    pub fn last_key_index(&self) -> Option<u64> {
+        let ix = self.index.lock().unwrap();
+        ix.packets.iter().rposition(|p| p.key).map(|i| ix.evicted + i as u64)
+    }
+
+    pub fn from_index(self: &Arc<Self>, index: u64, limit: usize) -> (u64, Vec<Packet>, Pin) {
+        let mut ix = self.index.lock().unwrap();
+        let first = index.max(ix.evicted);
+        let packets: Vec<Packet> = ix.packets.range(((first - ix.evicted) as usize).min(ix.packets.len())..).take(limit).copied().collect();
+        let pin = self.pin_locked(&mut ix, &packets);
+        (first, packets, pin)
     }
 
     fn pin_locked(self: &Arc<Self>, ix: &mut Index, packets: &[Packet]) -> Pin {
@@ -177,6 +196,7 @@ impl TrackRing {
             while ix.packets.front().is_some_and(|p| p.seg == id) {
                 let p = ix.packets.pop_front().unwrap();
                 ix.bytes -= p.len as u64;
+                ix.evicted += 1;
             }
             doomed.push(ix.segments.pop_front().unwrap().path);
         }

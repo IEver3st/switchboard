@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use switchboard_capture::mp4::{ProbeInfo, probe};
 
-use crate::library_index::{CaptureSource, LibraryIndex};
+use crate::library_index::{CaptureSource, EventMarker, LibraryIndex};
 use crate::settings::thumbnails_dir;
 
 pub const THUMB_W: usize = 480;
@@ -35,6 +35,7 @@ pub struct Clip {
     pub game: String,
     pub source: CaptureSource,
     pub favorite: bool,
+    pub session: bool,
     pub events: Vec<String>,
     pub modified: SystemTime,
     pub local: LocalTime,
@@ -91,6 +92,7 @@ pub enum SourceFilter {
     All,
     Manual,
     Auto,
+    Sessions,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -290,7 +292,8 @@ impl Library {
         if let Ok(entries) = std::fs::read_dir(&self.dir) {
             for e in entries.flatten() {
                 let path = e.path();
-                if !path.extension().is_some_and(|x| x.eq_ignore_ascii_case("mp4")) {
+                let unfinished = path.file_name().is_some_and(|n| n.to_string_lossy().starts_with(".switchboard-"));
+                if unfinished || !path.extension().is_some_and(|x| x.eq_ignore_ascii_case("mp4")) {
                     continue;
                 }
                 let Ok(m) = e.metadata() else { continue };
@@ -307,6 +310,7 @@ impl Library {
                     title: String::new(),
                     source: CaptureSource::Manual,
                     favorite: false,
+                    session: false,
                     events: Vec::new(),
                     file_name,
                     path,
@@ -369,6 +373,10 @@ impl Library {
         self.dirty = true;
     }
 
+    pub fn markers(&self, file_name: &str) -> Vec<EventMarker> {
+        self.index.get(file_name).map(|m| m.events.clone()).unwrap_or_default()
+    }
+
     pub fn find(&self, file_name: &str) -> Option<&Clip> {
         self.clips.iter().find(|c| c.file_name == file_name)
     }
@@ -421,7 +429,8 @@ impl Library {
                         && f.game.as_ref().is_none_or(|g| &c.game == g)
                         && match f.source {
                             SourceFilter::All => true,
-                            SourceFilter::Manual => c.source == CaptureSource::Manual,
+                            SourceFilter::Manual => c.source == CaptureSource::Manual && !c.session,
+                            SourceFilter::Sessions => c.session,
                             SourceFilter::Auto => c.source == CaptureSource::Auto,
                         }
                         && f.event.as_ref().is_none_or(|e| c.events.iter().any(|k| k == e))
@@ -630,8 +639,11 @@ fn apply_meta(c: &mut Clip, index: &LibraryIndex) {
     }
     c.favorite = meta.is_some_and(|m| m.favorite);
     c.source = meta.map(|m| m.source).unwrap_or_default();
+    c.session = meta.is_some_and(|m| m.session);
     c.events = meta.map(|m| m.events.iter().map(|e| e.kind.clone()).collect()).unwrap_or_default();
-    c.title = meta.and_then(|m| m.title.clone()).unwrap_or_else(|| default_title(&c.game, c.local));
+    c.title = meta.and_then(|m| m.title.clone()).unwrap_or_else(|| {
+        if c.session { default_title(&format!("{} session", c.game), c.local) } else { default_title(&c.game, c.local) }
+    });
 }
 
 /// "SB FiveM · Oct 5, 9:30 PM", as the old app names clips.
@@ -646,12 +658,33 @@ pub fn default_title(game: &str, t: LocalTime) -> String {
 }
 
 /// Game name from "SB_<Game>_<date>_<time>.mp4"; display captures read as Desktop.
+pub fn hold(path: &Path) -> Option<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const SHARE_READ_AND_WRITE: u32 = 3;
+    std::fs::OpenOptions::new().read(true).share_mode(SHARE_READ_AND_WRITE).open(path).ok()
+}
+
+pub fn sweep_unfinished(dir: &Path) {
+    let Ok(files) = std::fs::read_dir(dir) else { return };
+    for f in files.flatten().filter(|f| f.file_name().to_string_lossy().starts_with(".switchboard-") && untouched(&f.path())) {
+        let _ = std::fs::remove_file(f.path());
+    }
+}
+
+pub fn untouched(path: &Path) -> bool {
+    const LEFT_BEHIND: Duration = Duration::from_secs(3600);
+    std::fs::metadata(path).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|age| age > LEFT_BEHIND))
+}
+
 pub fn game_of(path: &Path) -> String {
     let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
     let raw = stem
         .strip_prefix("SB_")
         .and_then(|rest| {
-            let parts: Vec<&str> = rest.split('_').collect();
+            let mut parts: Vec<&str> = rest.split('_').collect();
+            if parts.len() >= 4 && parts.last().is_some_and(|n| n.len() <= 3 && n.bytes().all(|b| b.is_ascii_digit())) {
+                parts.pop();
+            }
             (parts.len() >= 3).then(|| parts[..parts.len() - 2].join(" "))
         })
         .filter(|t| !t.is_empty())
@@ -767,7 +800,9 @@ pub fn clock_time(t: LocalTime) -> String {
 
 pub fn bytes_label(b: u64) -> String {
     let b = b as f64;
-    if b >= 1e9 {
+    if b >= 1e10 {
+        format!("{:.0} GB", b / 1e9)
+    } else if b >= 1e9 {
         format!("{:.1} GB", b / 1e9)
     } else if b >= 1e6 {
         format!("{:.0} MB", b / 1e6)

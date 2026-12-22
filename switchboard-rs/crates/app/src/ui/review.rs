@@ -5,8 +5,8 @@
 //!
 //!   switchboard-rs --review-shot out.png <width> <height> <scale> <scenario> [scroll]
 //!
-//! Scenarios: clips, list, selection, popover, guide, search, empty, settings, settings-auto, delete, share, share-run,
-//! editor, editor-edit, add-clips, add-clips-run, new-clips, editor-play, editor-close, editor-kill,
+//! Scenarios: clips, list, selection, popover, guide, search, empty, settings, settings-auto, settings-sessions, delete, share, share-run,
+//! editor, editor-edit, editor-captions, editor-captions-empty, editor-vertical, editor-vertical-camera, editor-vertical-whole, condense, add-clips, add-clips-run, new-clips, editor-play, editor-close, editor-kill,
 //! thumbs-idle.
 
 use std::path::Path;
@@ -59,6 +59,7 @@ pub fn review_shot(out: &Path, w: f32, h: f32, scale: f32, scenario: &str, scrol
             d
         })
     });
+    // SB_REVIEW_WAIT=<seconds> keeps drawing while a clicked job works.
     // SB_REVIEW_CLEAN: the live state as if the service were this build with
     // no pending update, so version notices stay out of screenshots.
     let clean = std::env::var_os("SB_REVIEW_CLEAN").is_some();
@@ -80,7 +81,7 @@ pub fn review_shot(out: &Path, w: f32, h: f32, scale: f32, scenario: &str, scrol
     let store_dir = std::env::temp_dir().join(format!("switchboard-review-projects-{}", std::process::id()));
     app.store = switchboard_project::store::Store::open(&store_dir);
     match scenario {
-        "settings" | "settings-auto" | "settings-formats" | "settings-app" | "settings-blocked" => app.open_settings(),
+        "settings" | "settings-auto" | "settings-formats" | "settings-app" | "settings-blocked" | "settings-sessions" => app.open_settings(),
         "list" => app.lib.view = View::List,
         "search" => app.lib.set_query("no such clip".into()),
         _ => {}
@@ -106,12 +107,20 @@ pub fn review_shot(out: &Path, w: f32, h: f32, scale: f32, scenario: &str, scrol
         "thumbs-idle" => 60,
         _ => 16,
     };
-    for i in 0..frames {
+    let waiting = std::env::var("SB_REVIEW_WAIT").ok().and_then(|s| s.parse::<usize>().ok()).map_or(0, |s| s * 5);
+    let mut settled_at = None;
+    for i in 0..frames + waiting {
+        if i >= frames && !app.working() {
+            let since = *settled_at.get_or_insert(i);
+            if i > since + 5 {
+                break;
+            }
+        }
         if scenario == "share-run" && i > 12 && app.share.as_ref().is_some_and(|s| s.settled()) {
             break;
         }
         let auto = scenario == "settings-auto" && i >= 8;
-        let tweak = matches!(scenario, "settings-formats" | "settings-app" | "settings-blocked" | "app-waiting" | "app-blocked" | "share-ffmpeg" | "share-installing");
+        let tweak = matches!(scenario, "settings-formats" | "settings-app" | "settings-blocked" | "settings-sessions" | "app-waiting" | "app-blocked" | "share-ffmpeg" | "share-installing" | "recording" | "recording-only" | "recording-end");
         if (clean || auto || tweak)
             && let Some(st) = app.link.state()
         {
@@ -133,11 +142,34 @@ pub fn review_shot(out: &Path, w: f32, h: f32, scale: f32, scenario: &str, scrol
                     info.codec_note = Some("AV1 could not start on this graphics card, so Switchboard is recording H.264".into());
                 }
             }
+            if scenario == "settings-sessions" {
+                st.voice_ready = true;
+                st.settings.voice_save = true;
+                st.settings.session_video = crate::settings::SessionVideo::Smaller;
+                st.settings.session_limit_gb = Some(250);
+                st.session_hourly = Some(11_000_000_000);
+                let app = |key: &str, name: &str| switchboard_capture::AppChoice { key: key.into(), name: name.into() };
+                st.settings.record_apps = vec![app("cs2", "Counter-Strike 2"), app("rdr2", "Red Dead Redemption 2")];
+            }
+            if scenario.starts_with("recording") {
+                st.session = Some(crate::protocol::SessionState {
+                    seconds: 5_047.0,
+                    bytes: 44_300_000_000,
+                    moments: 7,
+                    free_bytes: 612_000_000_000,
+                    finishing: scenario == "recording-end",
+                    waiting: None,
+                });
+                if scenario == "recording-only" {
+                    st.settings.replay_enabled = false;
+                    st.replay = crate::protocol::ReplayState::Off;
+                }
+            }
             if scenario == "share-ffmpeg" {
                 st.ffmpeg = crate::protocol::FfmpegState::Failed { message: "the server didn't answer".into() };
             } else if scenario == "share-installing" {
                 st.ffmpeg = crate::protocol::FfmpegState::Downloading { permille: 420 };
-            } else if tweak && scenario != "settings-formats" {
+            } else if tweak && !matches!(scenario, "settings-formats" | "settings-sessions") && !scenario.starts_with("recording") {
                 let name = "Counter-Strike 2".to_string();
                 st.settings.capture_app = Some(switchboard_capture::AppChoice { key: "cs2".into(), name: name.clone() });
                 let problem = scenario.ends_with("blocked").then(|| format!("{name} runs as administrator, so Windows won't let Switchboard record it"));
@@ -216,6 +248,58 @@ pub fn review_shot(out: &Path, w: f32, h: f32, scale: f32, scenario: &str, scrol
                             ed.toggle_play();
                             play_from = Some((Instant::now(), ed.playback.out_ms));
                         }
+                    }
+                }
+                "sessions" => {
+                    for (k, c) in app.lib.clips.iter_mut().take(2).enumerate() {
+                        c.session = true;
+                        c.title = format!("{} session \u{b7} Dec 21, 9:14 PM", c.game);
+                        c.events = vec!["Moment".into(); k * 7];
+                    }
+                }
+                "editor-moments" | "editor-moments-empty" | "editor-moments-montage" => {
+                    let chosen = std::env::var("SB_REVIEW_CLIP").ok().and_then(|f| app.lib.find(&f).map(|c| c.path.clone()));
+                    if let Some(p) = chosen.or_else(|| app.lib.visible_paths().first().cloned()) {
+                        app.open_editor(&p);
+                        if let Some(mut ed) = app.editor.take() {
+                            app.sample_moments(&mut ed, scenario != "editor-moments-empty");
+                            if scenario == "editor-moments-montage" {
+                                app.open_next = app.montage_of_moments(&ed);
+                            }
+                            app.editor = Some(ed);
+                        }
+                    }
+                }
+                "editor-captions" | "editor-captions-empty" | "editor-vertical" | "editor-vertical-camera" | "editor-vertical-whole" => {
+                    let chosen = std::env::var("SB_REVIEW_CLIP").ok().and_then(|f| app.lib.find(&f).map(|c| c.path.clone()));
+                    if let Some(p) = chosen.or_else(|| app.lib.visible_paths().first().cloned()) {
+                        app.open_editor(&p);
+                        if let Some(mut ed) = app.editor.take() {
+                            use crate::settings::VerticalLayout;
+                            match scenario {
+                                "editor-captions" | "editor-captions-empty" => {
+                                    ed.sample_captions(scenario == "editor-captions");
+                                    ed.seek(3_000.0, true);
+                                }
+                                _ => {
+                                    app.sample_moments(&mut ed, true);
+                                    let layout = match scenario {
+                                        "editor-vertical-camera" => VerticalLayout::Facecam,
+                                        "editor-vertical-whole" => VerticalLayout::WholeScreen,
+                                        _ => VerticalLayout::Gameplay,
+                                    };
+                                    app.sample_vertical(&mut ed, layout);
+                                }
+                            }
+                            app.editor = Some(ed);
+                        }
+                    }
+                }
+                "condense" => {
+                    if let Some(c) = app.lib.clips.first_mut() {
+                        c.session = true;
+                        let (file, picked) = (c.file_name.clone(), vec![9_000, 34_000, 58_000]);
+                        app.ask_condense(&file, Some((5_000, 3_000, picked)));
                     }
                 }
                 "editor" | "editor-edit" | "editor-overlay" => {
@@ -297,10 +381,10 @@ pub fn review_shot(out: &Path, w: f32, h: f32, scale: f32, scenario: &str, scrol
             ..Default::default()
         };
         if let Some(at) = click {
-            if i == 8 {
+            if i == 11 {
                 input.events.push(egui::Event::PointerMoved(at));
             }
-            if i == 9 {
+            if i == 12 {
                 for pressed in [true, false] {
                     let button = egui::PointerButton::Primary;
                     input.events.push(egui::Event::PointerButton { pos: at, button, pressed, modifiers: egui::Modifiers::NONE });

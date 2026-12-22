@@ -10,7 +10,10 @@
 //! as soon as the window closes its stdin.
 //!
 //! Control: one JSON message per line, [`Cmd`] on stdin and [`Event`] on
-//! stdout. Frames never go through the pipes: the window creates a shared
+//! stdout. Frames never go through the pipes. Normally the helper presents
+//! them on the GPU to a composition surface the window places over its own
+//! picture area (preview_surface.rs). When the window has to draw over or
+//! adjust the picture it asks for CPU frames instead: it creates a shared
 //! section ([`frames`]) and hands the helper a duplicated handle; the helper
 //! writes the newest frame there and the window copies it when it paints.
 //!
@@ -27,14 +30,16 @@ use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use switchboard_media::{Frame, GainProvider, Player};
+use switchboard_media::{Frame, GainProvider, Output, Painter, Player, Surface};
 use switchboard_project::{AudioAutomation, Project, Segment, TrackTrim, automation_gain_at, source_to_edited_ms, speed_at};
 
 /// Frame size for clips the window hasn't asked a size for yet.
 const DEFAULT_W: u32 = 1280;
 const DEFAULT_H: u32 = 720;
 /// Longest gap between position-only status updates while playing.
-const STATUS_INTERVAL: Duration = Duration::from_millis(40);
+const STATUS_INTERVAL: Duration = Duration::from_millis(33);
+const FAST_STATUS_INTERVAL: Duration = Duration::from_millis(16);
+const PREROLL_MS: f64 = 1500.0;
 /// Longest accepted command line (a project is a few KB).
 const MAX_LINE: usize = 8 << 20;
 
@@ -45,6 +50,9 @@ const MAX_LINE: usize = 8 << 20;
 pub enum Cmd {
     /// The shared frame section. `handle` is valid in the helper process.
     Frames { handle: u64, bytes: u64 },
+    /// The composition surface to present to, valid in the helper process.
+    Surface { handle: u64 },
+    Present(Present),
     /// The project being edited and the file behind each clip id.
     Project { project: Box<Project>, paths: HashMap<String, PathBuf> },
     /// Move to output time `out_ms`, then play or stay paused.
@@ -60,6 +68,14 @@ pub enum Cmd {
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Present {
+    pub surface: bool,
+    pub fast_status: bool,
+    pub canvas: Option<(u32, u32)>,
+    pub selected: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct Status {
     /// The last Seek/Pause applied; older UI commands are superseded.
     pub generation: u64,
@@ -70,6 +86,13 @@ pub struct Status {
     pub playing: bool,
     /// Sequence number of the newest frame in the section (0 = none).
     pub frame: u64,
+    /// Picture size on the composition surface while it is being presented to.
+    #[serde(default)]
+    pub surface: Option<(u32, u32)>,
+    #[serde(default)]
+    pub composed: bool,
+    #[serde(default)]
+    pub surface_failed: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -389,33 +412,61 @@ enum Msg {
     Cmd(Cmd),
     /// A player published a frame.
     Frame,
+    Prepared(usize, Box<Result<Open, String>>),
     Quit,
 }
 
 struct Open {
+    clip_id: String,
     player: Player,
     gains: Arc<Gains>,
-    last_used: Instant,
+}
+
+pub fn continues_into_next(project: &Project, i: usize) -> bool {
+    project.segments.get(i).zip(project.segments.get(i + 1)).is_some_and(|(a, b)| a.clip_id == b.clip_id && a.trim_end_ms == b.trim_start_ms)
+}
+
+fn run_end_ms(project: &Project, from: usize) -> i64 {
+    let mut i = from;
+    while continues_into_next(project, i) {
+        i += 1;
+    }
+    project.segments[i].trim_end_ms
+}
+
+struct Prepared {
+    segment: usize,
+    clip_id: String,
+    source_ms: f64,
+    result: Option<Result<Open, String>>,
 }
 
 /// Preview playback across a project's segments: maps output time to
 /// (segment, source time), follows speed changes and freezes, and keeps
-/// per-track gains live. Moved here unchanged in behaviour from the window.
+/// per-track gains live. The segment after the playing one is opened and
+/// positioned ahead of time on its own thread, so a cut never waits.
 struct Controller {
-    project: Option<Project>,
+    project: Option<Arc<Project>>,
     paths: HashMap<String, PathBuf>,
-    open: HashMap<String, Open>,
+    current: Option<Open>,
+    spare: Option<Open>,
+    prepared: Option<Prepared>,
     /// Frame size the window asked for, per clip.
     sizes: HashMap<String, (u32, u32)>,
     /// The most recent size asked for: the box for clips without their own.
     last_size: (u32, u32),
+    surface: Option<Arc<Surface>>,
+    presenting: bool,
+    canvas: Option<(u32, u32)>,
+    selected: Option<String>,
     generation: u64,
     playing: bool,
     out_ms: f64,
     segment: usize,
     source_ms: f64,
     frozen: bool,
-    freeze_clock: Option<Instant>,
+    /// When the freeze began to be held, and the output time it began at.
+    freeze_clock: Option<(Instant, f64)>,
     volume: f32,
     muted: bool,
     error: Option<String>,
@@ -427,9 +478,15 @@ impl Controller {
         Controller {
             project: None,
             paths: HashMap::new(),
-            open: HashMap::new(),
+            current: None,
+            spare: None,
+            prepared: None,
             sizes: HashMap::new(),
             last_size: (DEFAULT_W, DEFAULT_H),
+            surface: None,
+            presenting: false,
+            canvas: None,
+            selected: None,
             generation: 0,
             playing: false,
             out_ms: 0.0,
@@ -445,47 +502,126 @@ impl Controller {
     }
 
     fn close(&mut self) {
-        self.open.clear();
+        self.current = None;
+        self.spare = None;
+        self.prepared = None;
+        self.surface = None;
+        self.presenting = false;
+        self.canvas = None;
+        self.selected = None;
         self.project = None;
         self.playing = false;
         self.freeze_clock = None;
         self.error = None;
     }
 
-    fn player(&mut self, clip_id: &str) -> Option<&Open> {
-        if !self.open.contains_key(clip_id) {
-            let path = self.paths.get(clip_id)?.clone();
-            // Keep at most two clips open: the current one and the next.
-            if self.open.len() >= 2
-                && let Some(oldest) = self.open.iter().min_by_key(|(_, o)| o.last_used).map(|(k, _)| k.clone())
-            {
-                self.open.remove(&oldest);
-            }
-            let gains = Arc::new(Gains::default());
-            let asked = self.sizes.get(clip_id).copied();
-            let fallback = self.last_size;
+    fn live_output(&self) -> Output {
+        match &self.surface {
+            Some(s) if self.presenting && !s.failed() => Output::Surface(s.clone(), self.painter().map(Arc::new)),
+            _ => Output::Frames,
+        }
+    }
+
+    fn painter(&self) -> Option<Painter> {
+        let size = self.canvas?;
+        let project = self.project.clone()?;
+        let current = self.current.as_ref().filter(|o| project.segments.get(self.segment).is_some_and(|s| s.clip_id == o.clip_id))?;
+        let info = current.player.info();
+        Some(crate::scene::painter(project, self.segment, (info.width, info.height), size, self.selected.clone(), self.frozen))
+    }
+
+    fn repaint(&self) {
+        if self.presenting
+            && self.canvas.is_some()
+            && let Some(o) = &self.current
+        {
+            o.player.set_output(self.live_output());
+        }
+    }
+
+    fn opener(&self, clip_id: &str, output: Output) -> Option<impl FnOnce() -> Result<Open, String> + Send + 'static> {
+        let path = self.paths.get(clip_id)?.clone();
+        let asked = self.sizes.get(clip_id).copied();
+        let fallback = self.last_size;
+        let wake = Mutex::new(self.wake.clone());
+        let clip_id = clip_id.to_string();
+        Some(move || {
             let size = move |info: &switchboard_media::MediaInfo| match asked {
                 Some(s) => s,
                 None => switchboard_media::fit(info.width, info.height, fallback.0, fallback.1),
             };
-            match Player::open_sized(&path, gains.clone(), size) {
-                Ok(player) => {
-                    let wake = self.wake.clone();
-                    player.set_frame_callback(Box::new(move || {
-                        let _ = wake.send(Msg::Frame);
-                    }));
-                    self.open.insert(clip_id.to_string(), Open { player, gains, last_used: Instant::now() });
-                    self.error = None;
-                }
+            let gains = Arc::new(Gains::default());
+            let player = Player::open_sized(&path, gains.clone(), output, size).map_err(|e| format!("Couldn't open {clip_id}: {e:#}"))?;
+            player.set_frame_callback(Box::new(move || {
+                let _ = wake.lock().unwrap_or_else(|e| e.into_inner()).send(Msg::Frame);
+            }));
+            Ok(Open { clip_id, player, gains })
+        })
+    }
+
+    /// Makes the player for `segment` current: the one prepared for it, the
+    /// one already on that clip, or a new one.
+    fn activate(&mut self, segment: usize, clip_id: &str) -> Option<&Open> {
+        if let Some(p) = self.prepared.take_if(|p| p.segment == segment && p.clip_id == clip_id && matches!(p.result, Some(Ok(_))))
+            && let Some(Ok(open)) = p.result
+        {
+            self.make_current(open);
+        } else if self.current.as_ref().is_none_or(|o| o.clip_id != clip_id) {
+            let open = match self.spare.take_if(|o| o.clip_id == clip_id) {
+                Some(open) => Ok(open),
+                None => self.opener(clip_id, Output::Hold)?(),
+            };
+            match open {
+                Ok(open) => self.make_current(open),
                 Err(e) => {
-                    self.error = Some(format!("Couldn't open {clip_id}: {e:#}"));
+                    if let Some(o) = &self.current {
+                        o.player.pause();
+                    }
+                    self.error = Some(e);
                     return None;
                 }
             }
         }
-        let o = self.open.get_mut(clip_id)?;
-        o.last_used = Instant::now();
-        Some(o)
+        self.error = None;
+        self.current.as_ref()
+    }
+
+    /// Hands the output over. The old picture stays up until the new player
+    /// shows its first one after the seek that follows.
+    fn make_current(&mut self, open: Open) {
+        if let Some(old) = self.current.take() {
+            old.player.pause();
+            old.player.set_output(Output::Hold);
+            self.spare = Some(old);
+        }
+        self.current = Some(open);
+    }
+
+    fn set_canvas(&mut self, canvas: Option<(u32, u32)>, selected: Option<String>) {
+        let canvas = canvas.map(|(w, h)| frames::clamp(w, h));
+        if (self.canvas, &self.selected) == (canvas, &selected) {
+            return;
+        }
+        self.canvas = canvas;
+        self.selected = selected;
+        if self.presenting
+            && let Some(o) = &self.current
+        {
+            o.player.set_output(self.live_output());
+        }
+    }
+
+    fn set_presenting(&mut self, on: bool) {
+        if self.presenting == on {
+            return;
+        }
+        self.presenting = on;
+        if let Some(s) = &self.surface {
+            s.reset_picture();
+        }
+        if let Some(o) = &self.current {
+            o.player.set_output(self.live_output());
+        }
     }
 
     fn output_volume(&self) -> f32 {
@@ -495,7 +631,8 @@ impl Controller {
     fn set_size(&mut self, clip_id: String, w: u32, h: u32) {
         let (w, h) = frames::clamp(w, h);
         self.last_size = (w, h);
-        if let Some(o) = self.open.get(&clip_id) {
+        let ready = self.prepared.as_ref().and_then(|p| p.result.as_ref()?.as_ref().ok());
+        for o in self.current.iter().chain(&self.spare).chain(ready).filter(|o| o.clip_id == clip_id) {
             o.player.set_output_size(w, h);
         }
         self.sizes.insert(clip_id, (w, h));
@@ -512,29 +649,84 @@ impl Controller {
         let seg = &project.segments[i];
         let volume = self.output_volume();
         let playing = self.playing && !frozen;
-        let Some(o) = self.player(&seg.clip_id) else { return };
+        if self.activate(i, &seg.clip_id).is_none() {
+            return;
+        }
+        let output = self.live_output();
+        let Some(o) = &self.current else { return };
         let tracks = o.player.info().tracks.len();
         o.gains.update(seg, tracks, volume, frozen);
         o.player.pause();
-        o.player.set_play_range(seg.trim_start_ms as f64, Some(seg.trim_end_ms as f64));
+        o.player.set_play_range(seg.trim_start_ms as f64, Some(run_end_ms(&project, i) as f64));
         o.player.seek(src, exact);
+        o.player.set_output(output);
         if playing {
             o.player.set_rate(speed_at(src, seg.edits()));
             o.player.play();
         }
-        for (k, other) in &self.open {
-            if *k != seg.clip_id {
-                other.player.pause();
-            }
-        }
-        self.freeze_clock = frozen.then(Instant::now);
+        self.freeze_clock = frozen.then(|| (Instant::now(), self.out_ms));
     }
 
     fn pause(&mut self) {
         self.playing = false;
         self.freeze_clock = None;
-        for o in self.open.values() {
+        if let Some(o) = &self.current {
             o.player.pause();
+        }
+    }
+
+    /// Opens and positions the player for the segment after this one while
+    /// the current one plays its last moments.
+    fn prepare_next(&mut self, project: &Project, starts: &[i64]) {
+        let next = self.segment + 1;
+        let Some(seg) = project.segments.get(next) else { return };
+        let start = starts[next] as f64;
+        if start - self.out_ms > PREROLL_MS {
+            return;
+        }
+        let Some((_, source_ms, _)) = project.locate(start) else { return };
+        if let Some(p) = &self.prepared {
+            let same = p.segment == next && p.clip_id == seg.clip_id && p.source_ms == source_ms;
+            if same || p.result.is_none() {
+                return;
+            }
+        }
+        self.prepared = None;
+        if continues_into_next(project, self.segment) {
+            return;
+        }
+        let spare = self.spare.take().filter(|o| o.clip_id == seg.clip_id);
+        let position = move |o: &Open| {
+            o.player.set_output(Output::Hold);
+            o.player.seek(source_ms, true);
+        };
+        let result = match spare {
+            Some(open) => {
+                position(&open);
+                Some(Ok(open))
+            }
+            None => {
+                let Some(open) = self.opener(&seg.clip_id, Output::Hold) else { return };
+                let wake = self.wake.clone();
+                let spawned = std::thread::Builder::new().name("host-preroll".into()).spawn(move || {
+                    let result = open();
+                    if let Ok(o) = &result {
+                        position(o);
+                    }
+                    let _ = wake.send(Msg::Prepared(next, Box::new(result)));
+                });
+                if spawned.is_err() {
+                    return;
+                }
+                None
+            }
+        };
+        self.prepared = Some(Prepared { segment: next, clip_id: seg.clip_id.clone(), source_ms, result });
+    }
+
+    fn prepared(&mut self, segment: usize, result: Result<Open, String>) {
+        if let Some(p) = self.prepared.as_mut().filter(|p| p.segment == segment && p.result.is_none()) {
+            p.result = Some(result);
         }
     }
 
@@ -546,26 +738,31 @@ impl Controller {
         let starts = project.segment_starts();
         let seg_start = starts[self.segment] as f64;
         let volume = self.output_volume();
-        if let Some(o) = self.open.get(&seg.clip_id) {
+        if let Some(o) = self.current.as_ref().filter(|o| o.clip_id == seg.clip_id) {
             let tracks = o.player.info().tracks.len();
             o.gains.update(seg, tracks, volume, self.frozen);
         }
         if !self.playing {
             return;
         }
+        self.prepare_next(&project, &starts);
         if self.frozen {
             // A freeze holds the frame; time passes on the wall clock.
-            let started = *self.freeze_clock.get_or_insert_with(Instant::now);
-            let held = started.elapsed().as_secs_f64() * 1000.0;
-            let at = self.out_ms + held;
-            if let Some((_, _, still)) = project.locate(at)
+            let (started, from) = *self.freeze_clock.get_or_insert((Instant::now(), self.out_ms));
+            let at = from + started.elapsed().as_secs_f64() * 1000.0;
+            if at >= project.duration_ms as f64 {
+                self.out_ms = project.duration_ms as f64;
+                self.pause();
+            } else if let Some((_, _, still)) = project.locate(at)
                 && !still
             {
                 self.seek(at, true);
+            } else {
+                self.out_ms = at;
             }
             return;
         }
-        let Some(o) = self.open.get(&seg.clip_id) else { return };
+        let Some(o) = self.current.as_ref().filter(|o| o.clip_id == seg.clip_id) else { return };
         let pos = o.player.position_ms();
         o.player.set_rate(speed_at(pos, seg.edits()));
         self.source_ms = pos;
@@ -582,7 +779,12 @@ impl Controller {
             self.seek(at, true);
             return;
         }
-        let at_end = pos >= seg.trim_end_ms as f64 - 2.0 || !o.player.is_playing();
+        // An uncut split plays straight through.
+        if pos >= seg.trim_end_ms as f64 && continues_into_next(&project, self.segment) {
+            self.segment += 1;
+            return;
+        }
+        let at_end = (pos >= seg.trim_end_ms as f64 - 2.0 && !continues_into_next(&project, self.segment)) || !o.player.is_playing();
         if at_end {
             if self.segment + 1 < project.segments.len() {
                 let next = starts[self.segment + 1] as f64;
@@ -596,11 +798,11 @@ impl Controller {
 
     /// The frame for the current position, if decoded.
     fn frame(&self) -> Option<Arc<Frame>> {
-        let seg = self.project.as_ref()?.segments.get(self.segment)?;
-        self.open.get(&seg.clip_id)?.player.frame()
+        self.current.as_ref()?.player.frame()
     }
 
     fn status(&self, frame: u64) -> Status {
+        let shown = self.surface.as_ref().filter(|s| self.presenting && !s.failed()).and_then(|s| s.picture());
         Status {
             generation: self.generation,
             out_ms: self.out_ms,
@@ -609,6 +811,9 @@ impl Controller {
             frozen: self.frozen,
             playing: self.playing,
             frame,
+            surface: shown.map(|s| (s.width, s.height)),
+            composed: shown.is_some_and(|s| s.composed),
+            surface_failed: self.surface.as_ref().is_some_and(|s| s.failed()) || self.current.as_ref().is_some_and(|o| !o.player.hardware_video()),
         }
     }
 }
@@ -674,6 +879,7 @@ pub fn run() -> anyhow::Result<()> {
     let mut sent_error: Option<String> = None;
     // The reader held the free slot: offer the frame again soon.
     let mut retry = false;
+    let mut status_interval = STATUS_INTERVAL;
     'main: loop {
         // Playing: tick often enough for freezes and segment ends. Paused:
         // nothing changes without a command or a frame, so just block.
@@ -694,6 +900,7 @@ pub fn run() -> anyhow::Result<()> {
             match msg {
                 Msg::Quit => break 'main,
                 Msg::Frame => {}
+                Msg::Prepared(segment, result) => ctl.prepared(segment, *result),
                 Msg::Cmd(cmd) => match cmd {
                     Cmd::Frames { handle, bytes } => {
                         let section = windows::Win32::Foundation::HANDLE(handle as usize as *mut _);
@@ -715,11 +922,25 @@ pub fn run() -> anyhow::Result<()> {
                             let _ = windows::Win32::Foundation::CloseHandle(section);
                         }
                     }
+                    Cmd::Surface { handle } => {
+                        let handle = windows::Win32::Foundation::HANDLE(handle as usize as *mut _);
+                        ctl.set_presenting(false);
+                        ctl.surface = Some(Arc::new(Surface::from_handle(handle)));
+                    }
+                    Cmd::Present(Present { surface, fast_status, canvas, selected }) => {
+                        if surface != ctl.presenting {
+                            published = None;
+                        }
+                        ctl.set_canvas(canvas, selected);
+                        ctl.set_presenting(surface);
+                        status_interval = if fast_status { FAST_STATUS_INTERVAL } else { STATUS_INTERVAL };
+                    }
                     Cmd::Project { project, paths } => {
-                        ctl.project = Some(*project);
+                        ctl.project = Some(Arc::new(*project));
                         ctl.paths = paths;
                         let n = ctl.project.as_ref().map_or(0, |p| p.segments.len());
                         ctl.segment = ctl.segment.min(n.saturating_sub(1));
+                        ctl.repaint();
                     }
                     Cmd::Seek { generation, out_ms, exact, playing } => {
                         ctl.generation = generation;
@@ -765,7 +986,8 @@ pub fn run() -> anyhow::Result<()> {
         }
         // Every status the window receives costs a repaint, so send one per
         // new frame or state change, and position-only updates (freezes,
-        // audio past the end of the video) at most every STATUS_INTERVAL.
+        // audio past the end of the video, pictures presented on the GPU) at
+        // most every `status_interval`.
         let status = ctl.status(seq);
         let due = match &sent_status {
             None => true,
@@ -775,7 +997,10 @@ pub fn run() -> anyhow::Result<()> {
                     || s.segment != status.segment
                     || s.frozen != status.frozen
                     || s.frame != status.frame
-                    || (s.out_ms != status.out_ms && sent_at.elapsed() >= STATUS_INTERVAL)
+                    || s.surface != status.surface
+                    || s.composed != status.composed
+                    || s.surface_failed != status.surface_failed
+                    || (s.out_ms != status.out_ms && sent_at.elapsed() >= status_interval)
                     || (!status.playing && s.out_ms != status.out_ms)
             }
         };

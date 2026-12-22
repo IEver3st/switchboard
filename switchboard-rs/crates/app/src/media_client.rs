@@ -62,11 +62,7 @@ impl Host {
             .stderr(Stdio::inherit())
             .spawn()
             .context("couldn't start the media helper")?;
-        if let Some(job) = job() {
-            unsafe {
-                let _ = AssignProcessToJobObject(job, HANDLE(child.as_raw_handle()));
-            }
-        }
+        tie_to_window(child.as_raw_handle());
         let mut stdin = child.stdin.take().ok_or_else(|| anyhow!("no helper stdin"))?;
         let stdout = child.stdout.take().ok_or_else(|| anyhow!("no helper stdout"))?;
         let (commands, rx) = mpsc::channel::<Vec<u8>>();
@@ -145,20 +141,23 @@ impl Host {
 
     /// Gives the helper the frame section (a duplicated handle).
     pub fn share_frames(&self, section: &FrameSection) -> Result<()> {
+        let handle = self.duplicate(section.handle)?;
+        self.send(&Cmd::Frames { handle, bytes: frames::BYTES as u64 });
+        Ok(())
+    }
+
+    pub fn share_surface(&self, surface: HANDLE) -> Result<()> {
+        let handle = self.duplicate(surface)?;
+        self.send(&Cmd::Surface { handle });
+        Ok(())
+    }
+
+    fn duplicate(&self, handle: HANDLE) -> Result<u64> {
         let mut target = HANDLE::default();
         unsafe {
-            DuplicateHandle(
-                GetCurrentProcess(),
-                section.handle,
-                HANDLE(self.child.as_raw_handle()),
-                &mut target,
-                0,
-                false,
-                DUPLICATE_SAME_ACCESS,
-            )?;
+            DuplicateHandle(GetCurrentProcess(), handle, HANDLE(self.child.as_raw_handle()), &mut target, 0, false, DUPLICATE_SAME_ACCESS)?;
         }
-        self.send(&Cmd::Frames { handle: target.0 as usize as u64, bytes: frames::BYTES as u64 });
-        Ok(())
+        Ok(target.0 as usize as u64)
     }
 
     /// Decodes a thumbnail into `cache`. Blocks the calling (worker) thread.
@@ -187,6 +186,14 @@ impl Drop for Host {
         // Dropping `commands` ends the writer thread, which closes the
         // helper's stdin; the helper then exits on its own. No waiting here.
         self.set_repaint(None);
+    }
+}
+
+pub fn tie_to_window(process: std::os::windows::io::RawHandle) {
+    if let Some(job) = job() {
+        unsafe {
+            let _ = AssignProcessToJobObject(job, HANDLE(process));
+        }
     }
 }
 

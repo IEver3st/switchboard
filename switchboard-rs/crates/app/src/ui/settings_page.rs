@@ -9,12 +9,18 @@ use switchboard_capture::{AudioDevice, Quality, TrackKind, VideoCodec};
 
 use super::library::{bytes_label, duration_label};
 use super::theme::*;
-use super::widgets::{Kind, button, combo, fader, icon, icon_button, keycaps, segmented, toggle};
+use super::widgets::{Kind, button, combo, fader, icon, icon_button, keycaps, segmented, text_field, toggle};
 use super::{App, Page, pick_folder, shortcut_text};
 use crate::auto::{AutoStatus, ProviderRow};
 use crate::protocol::{ReplayState, Request, ServiceState};
-use crate::settings::Settings;
+use crate::settings::{SessionVideo, Settings};
 use crate::shell;
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Shortcut {
+    Save,
+    Record,
+}
 
 const COLUMN: f32 = 720.0;
 const CONTROL_W: f32 = 340.0;
@@ -189,6 +195,8 @@ fn device_combo(ui: &mut Ui, id: &str, value: &mut Option<String>, devices: &[Au
     });
 }
 
+const SESSION_LIMITS_GB: [Option<u32>; 7] = [None, Some(50), Some(100), Some(250), Some(500), Some(1000), Some(2000)];
+
 impl App {
     pub(super) fn open_settings(&mut self) {
         self.page = Page::Settings;
@@ -204,7 +212,8 @@ impl App {
         ui.scope_builder(UiBuilder::new().max_rect(head).layout(Layout::left_to_right(Align::Center)), |ui| {
             if icon_button(ui, icon::BACK, "Back to clips (Esc)", false).clicked() {
                 self.page = Page::Clips;
-                self.recording_hotkey = false;
+                self.recording_hotkey = None;
+                self.hotkey_hint = None;
             }
             ui.label(RichText::new("Settings").font(font_strong(20.0)).color(TEXT));
         });
@@ -250,6 +259,76 @@ impl App {
         }
     }
 
+    fn hint_for(&self, which: Shortcut) -> Option<String> {
+        self.hotkey_hint.clone().filter(|_| self.recording_hotkey == Some(which))
+    }
+
+    fn session_section(&mut self, ui: &mut Ui, s: &mut Settings, state: Option<&ServiceState>) {
+        let sessions = self.lib.clips.iter().filter(|c| c.session);
+        let (count, bytes) = sessions.fold((0, 0), |(n, b), c| (n + 1, b + c.bytes));
+        section(ui, "Sessions", "A session records everything from start to stop, so you can pick the best moments later.", |ui| {
+            let error = state.and_then(|st| st.record_hotkey_error.clone()).map(|e| format!("Unavailable: {e}"));
+            let warn = self.hint_for(Shortcut::Record).or(error);
+            let desc = "Starts and stops a session. While one runs, the save shortcut also marks the moment.";
+            row(ui, "Session shortcut", desc, warn.as_deref(), |ui| self.hotkey_recorder(ui, s, Shortcut::Record));
+
+            let hourly = state.and_then(|st| st.session_hourly).map(|b| format!("About {} an hour. ", bytes_label(b))).unwrap_or_default();
+            let desc = match s.session_video {
+                SessionVideo::SameAsReplay => format!("{hourly}Uses the video settings above."),
+                SessionVideo::Smaller => format!("{hourly}Up to 1080p at 60 fps. Clips you save with the shortcut keep full quality."),
+            };
+            row(ui, "Session video", &desc, None, |ui| {
+                let options = [(SessionVideo::SameAsReplay, "Same as clips"), (SessionVideo::Smaller, "Smaller files")];
+                segmented(ui, &mut s.session_video, &options, "Session video");
+            });
+
+            row(ui, "Record automatically", "Starts a session when one of these opens and stops when it closes.", None, |ui| {
+                combo("record-apps", "Add a game\u{2026}", 150.0).show_ui(ui, |ui| {
+                    ui.set_min_width(240.0);
+                    let chosen = super::sources::pick_app(ui, &mut self.apps, &s.record_apps);
+                    s.record_apps.extend(chosen);
+                });
+            });
+            let mut remove = None;
+            for (i, app) in s.record_apps.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.set_min_height(32.0);
+                    ui.label(RichText::new(super::sources::short(&app.name)).font(font(12.5)).color(TEXT_SECONDARY));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if icon_button(ui, icon::CLOSE, &format!("Stop recording {}", app.name), false).clicked() {
+                            remove = Some(i);
+                        }
+                    });
+                });
+            }
+            if let Some(i) = remove {
+                s.record_apps.remove(i);
+            }
+
+            let using = match count {
+                0 => String::new(),
+                1 => format!("1 session uses {}. ", bytes_label(bytes)),
+                n => format!("{n} sessions use {}. ", bytes_label(bytes)),
+            };
+            let desc = match s.session_limit_gb {
+                None => format!("{using}Nothing is deleted on its own."),
+                Some(_) => format!("{using}When a session ends over the limit, the oldest are deleted for good. Favorites and sessions used in a project stay."),
+            };
+            row(ui, "Storage limit", &desc, None, |ui| {
+                let label = |gb: Option<u32>| match gb {
+                    None => "No limit".to_string(),
+                    Some(gb) if gb % 1000 == 0 => format!("{} TB", gb / 1000),
+                    Some(gb) => format!("{gb} GB"),
+                };
+                combo("session-limit", label(s.session_limit_gb), 150.0).show_ui(ui, |ui| {
+                    for gb in SESSION_LIMITS_GB {
+                        ui.selectable_value(&mut s.session_limit_gb, gb, label(gb));
+                    }
+                });
+            });
+        });
+    }
+
     fn settings_sections(&mut self, ui: &mut Ui, s: &mut Settings, before: &Settings, state: Option<&ServiceState>) {
         let track_error = |kind: TrackKind| -> Option<String> {
             state?.status.as_ref()?.tracks.iter().find(|t| t.kind == kind)?.error.as_ref()?;
@@ -273,10 +352,36 @@ impl App {
                 });
             });
             let hotkey_error = state.and_then(|st| st.hotkey_error.clone()).map(|e| format!("Unavailable: {e}"));
-            let warn = self.hotkey_hint.clone().or(hotkey_error);
-            row(ui, "Save shortcut", "Works while games are focused.", warn.as_deref(), |ui| self.hotkey_recorder(ui, s));
-            row(ui, "Saved-clip notice", "A small notice in the corner that never takes focus from your game.", None, |ui| {
-                toggle(ui, &mut s.show_toast, "Saved-clip notice");
+            let warn = self.hint_for(Shortcut::Save).or(hotkey_error);
+            row(ui, "Save shortcut", "Works while games are focused.", warn.as_deref(), |ui| self.hotkey_recorder(ui, s, Shortcut::Save));
+            if state.is_some_and(|st| st.voice_ready) {
+                let problem = state.and_then(|st| st.voice_problem.as_deref());
+                let desc = format!("Say \u{201c}{}\u{201d} instead of pressing the shortcut. Speech stays on this PC.", s.voice_phrase);
+                row(ui, "Save by voice", &desc, problem, |ui| {
+                    toggle(ui, &mut s.voice_save, "Save by voice");
+                });
+                if s.voice_save {
+                    row(ui, "Phrase", "Two or more words you wouldn't say by accident.", None, |ui| {
+                        let id = egui::Id::new("voice-phrase");
+                        let mut text = ui.data_mut(|d| d.get_temp::<String>(id)).unwrap_or_else(|| s.voice_phrase.clone());
+                        ui.set_max_width(220.0);
+                        let field = text_field(ui, id, &mut text, crate::voice::DEFAULT_PHRASE, 1, 40);
+                        if field.lost_focus() {
+                            s.voice_phrase = crate::voice::clean_phrase(&text);
+                        }
+                        let typing = field.has_focus();
+                        ui.data_mut(|d| {
+                            if typing {
+                                d.insert_temp(id, text);
+                            } else {
+                                d.remove_temp::<String>(id);
+                            }
+                        });
+                    });
+                }
+            }
+            row(ui, "Notices", "A small notice in the corner when a clip saves or a session starts. It never takes focus from your game.", None, |ui| {
+                toggle(ui, &mut s.show_toast, "Notices");
             });
         });
 
@@ -344,6 +449,8 @@ impl App {
                 toggle(ui, &mut s.cursor_track, "Record cursor track");
             });
         });
+
+        self.session_section(ui, s, state);
 
         let empty = Default::default();
         let devices = state.map(|st| &st.audio_devices).unwrap_or(&empty);
@@ -700,8 +807,8 @@ impl App {
         });
     }
 
-    fn hotkey_recorder(&mut self, ui: &mut Ui, s: &mut Settings) {
-        if self.recording_hotkey {
+    fn hotkey_recorder(&mut self, ui: &mut Ui, s: &mut Settings, which: Shortcut) {
+        if self.recording_hotkey == Some(which) {
             let captured = ui.input(|i| {
                 i.events.iter().find_map(|e| match e {
                     egui::Event::Key { key, pressed: true, modifiers, .. } => Some((*key, *modifiers)),
@@ -717,13 +824,21 @@ impl App {
             );
             if let Some((key, m)) = captured {
                 if key == egui::Key::Escape {
-                    self.recording_hotkey = false;
+                    self.recording_hotkey = None;
                     self.hotkey_hint = None;
                 } else if let Some(text) = shortcut_text(key, m) {
                     if global_hotkey::hotkey::HotKey::from_str(&text).is_ok() {
-                        s.hotkey = text;
-                        self.recording_hotkey = false;
-                        self.hotkey_hint = None;
+                        let (mine, other, taken) = match which {
+                            Shortcut::Save => (&mut s.hotkey, &s.record_hotkey, "starts sessions"),
+                            Shortcut::Record => (&mut s.record_hotkey, &s.hotkey, "saves clips"),
+                        };
+                        if &text == other {
+                            self.hotkey_hint = Some(format!("{text} already {taken}."));
+                        } else {
+                            *mine = text;
+                            self.recording_hotkey = None;
+                            self.hotkey_hint = None;
+                        }
                     } else {
                         self.hotkey_hint = Some(format!("{text} can't be used as a global shortcut."));
                     }
@@ -732,14 +847,15 @@ impl App {
                 }
             }
             if r.clicked_elsewhere() {
-                self.recording_hotkey = false;
+                self.recording_hotkey = None;
                 self.hotkey_hint = None;
             }
         } else {
             if button(ui, Kind::Secondary, None, "Change", true).clicked() {
-                self.recording_hotkey = true;
+                self.recording_hotkey = Some(which);
+                self.hotkey_hint = None;
             }
-            keycaps(ui, &s.hotkey, false);
+            keycaps(ui, if which == Shortcut::Save { &s.hotkey } else { &s.record_hotkey }, false);
         }
     }
 }

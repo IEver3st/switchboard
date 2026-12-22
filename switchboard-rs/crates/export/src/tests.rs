@@ -19,7 +19,7 @@ fn source(id: &str) -> ClipSource {
 
 fn job(project: Project, target: SizeTarget) -> ExportJob {
     let sources = project.segments.iter().map(|s| source(&s.clip_id)).collect();
-    ExportJob { project, sources, music_path: None, target, output: PathBuf::from("C:\\out\\clip.mp4") }
+    ExportJob { project, sources, music_path: None, target, fit_within: None, output: PathBuf::from("C:\\out\\clip.mp4") }
 }
 
 fn clip(ms: i64) -> Project {
@@ -99,7 +99,7 @@ fn vertical_canvas_crops_center_on_simple_path() {
     let mut p = clip(12_000);
     p.canvas_size = Canvas::Square;
     let g = graph_of(&plan_of(p, SizeTarget::Original).steps[0]).to_string();
-    assert!(g.contains("zoompan=") && g.contains("crop=720:720"), "{g}");
+    assert!(g.contains("crop=720:720:280:0,scale=720:720:flags=lanczos,setsar=1,fps=30[framed]"), "{g}");
 }
 
 #[test]
@@ -155,6 +155,7 @@ fn framing_keyframes_drive_zoompan() {
     let k = |t, x, zoom, transition| FramingKeyframe { time_ms: t, x, y: 0.5, zoom, transition };
     let e = VideoEdits {
         framing: Some(Framing {
+            facecam: None,
             mode: FramingMode::Fill,
             background: Default::default(),
             keyframes: vec![k(0, 0.2, 1.0, Interpolation::Smooth), k(2_000, 0.8, 2.0, Interpolation::Linear)],
@@ -172,15 +173,14 @@ fn framing_keyframes_drive_zoompan() {
     assert!(g.contains(":d=1:s=1280x720:fps=30,scale=404:720:force_original_aspect_ratio=increase,crop=404:720:x='(iw-ow)*(if(lt((t+1),2)"), "{g}");
     // Fit with a blurred background pads to the canvas aspect.
     let e = VideoEdits {
-        framing: Some(Framing { mode: FramingMode::Fit, background: switchboard_project::FramingBackground::Blur, keyframes: vec![] }),
+        framing: Some(Framing { mode: FramingMode::Fit, background: switchboard_project::FramingBackground::Blur, ..Default::default() }),
         ..Default::default()
     };
     let mut p = with_edits(clip(12_000), e);
     p.canvas_size = Canvas::Vertical;
     let g = graph_of(&plan_of(p, SizeTarget::Original).steps[0]).to_string();
-    assert!(g.contains("[background]scale=1280:2280:force_original_aspect_ratio=increase,crop=1280:2280,gblur=sigma=45.6[blurred]"), "{g}");
-    assert!(g.contains("[blurred][foreground]overlay=x=0:y=780[padded]"), "{g}");
-    assert!(g.contains("zoompan=z='1':x='0+(1280-iw/zoom)*(0.5)':y='780+(720-ih/zoom)*(0.5)':d=1:s=404x720:fps=30"), "{g}");
+    assert!(g.contains("[background]scale=202:360:force_original_aspect_ratio=increase,crop=202:360,gblur=sigma=7.2,scale=404:720,setsar=1[blurred]"), "{g}");
+    assert!(g.contains("[blurred][fitted]overlay=x=0:y=246[framed]"), "{g}");
 }
 
 #[test]

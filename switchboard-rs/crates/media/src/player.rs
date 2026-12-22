@@ -2,9 +2,11 @@
 //!
 //! Two worker threads share one `State` under a mutex + condvar:
 //!
-//! - Video: owns the decoder, keeps at most `AHEAD` RGBA frames decoded ahead
-//!   of the clock, publishes the latest frame with pts <= position, and
-//!   services seeks (latest request wins, so drags never queue up).
+//! - Video: owns the decoder, keeps a few pictures decoded ahead of the clock,
+//!   shows the latest one with pts <= position on the current [`Output`], and
+//!   services seeks (latest request wins, so drags never queue up). Scaling
+//!   and readback of queued pictures start as soon as they are decoded, so a
+//!   due picture never waits for the GPU. A lost device reopens the decoder.
 //! - Audio: owns one Source Reader per track and, only while playing at 1x,
 //!   a WASAPI stream. It mixes 10 ms blocks with the caller's gains and
 //!   publishes the device clock, which then drives `position_ms`.
@@ -35,13 +37,18 @@ use windows::Win32::System::Threading::{
 };
 use windows::core::PCWSTR;
 
-use crate::audio::{self, BLOCK, CHANNELS, Output, TrackReader};
+use crate::audio::{self, BLOCK, CHANNELS, TrackReader};
 use crate::mf;
-use crate::video::{Decoded, VideoDecoder};
+use crate::scene::Painter;
+use crate::surface::Surface;
+use crate::video::{Decoded, Purpose, Ticket, VideoDecoder};
 use crate::{Frame, GainProvider, MediaInfo, mp4};
 
 /// Decoded frames kept ahead of the one on screen.
-const AHEAD: usize = 3;
+const AHEAD_FRAMES: usize = 3;
+const RECOVERY_LIMIT: u32 = 5;
+const RECOVERY_WINDOW: Duration = Duration::from_secs(30);
+const RECOVERY_DELAY: Duration = Duration::from_millis(250);
 /// Exact seeks within this distance ahead of the decoder decode forward
 /// instead of seeking (one GOP on recorder clips).
 const FORWARD_SEEK_MS: f64 = 1000.0;
@@ -52,6 +59,13 @@ const AUDIO_START_GRACE_MS: f64 = 500.0;
 const AUDIO_EXTRAPOLATE_MS: f64 = 200.0;
 const CATCHUP_SEEK_MS: f64 = 1200.0;
 const LATE_FRAME_INTERVAL: Duration = Duration::from_millis(50);
+
+#[derive(Clone)]
+pub enum Output {
+    Frames,
+    Hold,
+    Surface(Arc<Surface>, Option<Arc<Painter>>),
+}
 
 #[derive(Clone, Copy)]
 struct SeekReq {
@@ -82,6 +96,7 @@ struct State {
     duration_ms: f64,
     /// Requested frame size not yet applied by the video thread.
     resize: Option<(u32, u32)>,
+    output: Option<Output>,
 }
 
 impl State {
@@ -198,16 +213,17 @@ impl Player {
     ///
     /// Frames fit `max_w x max_h` (aspect kept, never upscaled).
     pub fn open(path: &Path, max_w: u32, max_h: u32, gains: Arc<dyn GainProvider>) -> Result<Player> {
-        Player::open_with(path, gains, |info| crate::video::fit(info.width, info.height, max_w, max_h))
+        Player::open_sized(path, gains, Output::Frames, |info| crate::video::fit(info.width, info.height, max_w, max_h))
     }
 
     /// Like [`Player::open`], with frames of exactly the size `size` returns
     /// for the clip's facts (e.g. the pixel size the preview is drawn at).
-    pub fn open_sized(path: &Path, gains: Arc<dyn GainProvider>, size: impl FnOnce(&MediaInfo) -> (u32, u32)) -> Result<Player> {
-        Player::open_with(path, gains, size)
-    }
-
-    fn open_with(path: &Path, gains: Arc<dyn GainProvider>, size: impl FnOnce(&MediaInfo) -> (u32, u32)) -> Result<Player> {
+    pub fn open_sized(
+        path: &Path,
+        gains: Arc<dyn GainProvider>,
+        output: Output,
+        size: impl FnOnce(&MediaInfo) -> (u32, u32),
+    ) -> Result<Player> {
         let (info, movie) = crate::probe_full(path)?;
         let (out_w, out_h) = size(&info);
         let duration_ms = info.duration_ms.max(0) as f64;
@@ -226,6 +242,7 @@ impl Player {
             range_end: None,
             duration_ms,
             resize: None,
+            output: None,
         };
         let shared = Arc::new(Shared {
             state: Mutex::new(state),
@@ -246,7 +263,7 @@ impl Player {
             let (w, h, fps) = (info.width, info.height, info.fps);
             let handle = std::thread::Builder::new()
                 .name("media-video".into())
-                .spawn(move || video_main(s, &p, (w, h, fps, out_w, out_h), tx))?;
+                .spawn(move || video_main(s, p, (w, h, fps), (out_w, out_h), output, tx))?;
             match rx.recv() {
                 Ok(Ok(hw)) => {
                     hardware = hw;
@@ -369,6 +386,11 @@ impl Player {
         self.shared.frame.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    pub fn set_output(&self, output: Output) {
+        self.shared.lock().output = Some(output);
+        self.shared.notify();
+    }
+
     /// Called from the video thread whenever a new frame is published.
     /// Keep it cheap (e.g. request a repaint).
     pub fn set_frame_callback(&self, cb: Box<dyn Fn() + Send + Sync>) {
@@ -422,25 +444,43 @@ impl Drop for Player {
 
 // ------------------------------------------------------------------ video
 
+struct Queued {
+    picture: Decoded,
+    ticket: Option<Ticket>,
+}
+
 struct VideoWorker {
     shared: Arc<Shared>,
-    dec: VideoDecoder,
-    ahead: VecDeque<Arc<Frame>>,
+    path: PathBuf,
+    source: (u32, u32, f64),
+    size: (u32, u32),
+    dec: Option<VideoDecoder>,
+    output: Output,
+    ahead: VecDeque<Queued>,
+    /// The picture on screen, kept so it can be shown again at another size
+    /// or on another output without decoding.
+    held: Option<Decoded>,
     decoded_ms: f64,
     seen_seek: u64,
     pool: Vec<Vec<u8>>,
     last_publish: Instant,
     last_catchup_ms: f64,
+    recoveries: u32,
+    recovered_at: Instant,
 }
 
 fn video_main(
     shared: Arc<Shared>,
-    path: &Path,
-    (w, h, fps, out_w, out_h): (u32, u32, f64, u32, u32),
+    path: PathBuf,
+    source: (u32, u32, f64),
+    size: (u32, u32),
+    output: Output,
     ready: mpsc::Sender<Result<bool>>,
 ) {
     mf::init_thread();
-    let dec = match VideoDecoder::open(path, w, h, fps, out_w, out_h) {
+    let _mmcss = Mmcss::join();
+    let (w, h, fps) = source;
+    let dec = match VideoDecoder::open(&path, w, h, fps, size.0, size.1, Purpose::Playback) {
         Ok(d) => d,
         Err(e) => {
             let _ = ready.send(Err(e));
@@ -450,13 +490,20 @@ fn video_main(
     let hardware = dec.hardware;
     let mut worker = VideoWorker {
         shared,
-        dec,
+        path,
+        source,
+        size,
+        dec: Some(dec),
+        output: if hardware { output } else { Output::Frames },
         ahead: VecDeque::new(),
+        held: None,
         decoded_ms: f64::NEG_INFINITY,
         seen_seek: 0,
         pool: Vec::new(),
         last_publish: Instant::now(),
         last_catchup_ms: f64::NEG_INFINITY,
+        recoveries: 0,
+        recovered_at: Instant::now(),
     };
     // First frame before reporting ready, so the UI has a picture at once.
     if let Err(e) = worker.seek_to(SeekReq { epoch: 0, ms: 0.0, exact: false }) {
@@ -470,34 +517,46 @@ fn video_main(
 impl VideoWorker {
     fn run(&mut self) {
         loop {
-            let (seek, playing, resize) = {
+            let (seek, playing, resize, output) = {
                 let mut st = self.shared.lock();
                 if st.quit {
                     return;
                 }
-                ((st.seek.epoch != self.seen_seek).then_some(st.seek), st.playing, st.resize.take())
+                let seek = (st.seek.epoch != self.seen_seek).then_some(st.seek);
+                (seek, st.playing, st.resize.take(), st.output.take())
             };
-            if let Some((w, h)) = resize {
-                if let Err(e) = self.resize(w, h, playing && seek.is_none()) {
-                    switchboard_log::log!("media: video resize failed: {e:#}");
+            let output = match output {
+                Some(next @ Output::Surface(..)) if seek.is_some() && matches!(self.output, Output::Surface(..)) => {
+                    self.output = next.clone();
+                    Some(next)
                 }
-                continue;
-            }
+                o => o,
+            };
+            // The seek goes first, so a new output never shows the old picture.
             if let Some(req) = seek {
                 self.seen_seek = req.epoch;
                 if let Err(e) = self.seek_to(req) {
-                    // A broken stretch of video: keep the last frame, don't spin.
-                    switchboard_log::log!("media: video seek failed: {e:#}");
+                    self.recover(&e.context("video seek failed"));
                 }
+            }
+            let changed = resize.is_some() || output.is_some();
+            if changed {
+                let result = resize.map_or(Ok(()), |(w, h)| self.resize(w, h, playing)).and_then(|_| match output {
+                    Some(o) => self.switch_output(o),
+                    None => Ok(()),
+                });
+                if let Err(e) = result {
+                    self.recover(&e.context("video output change failed"));
+                }
+            }
+            if changed || seek.is_some() {
                 continue;
             }
             let wait = if playing {
                 match self.advance() {
                     Ok(w) => w,
                     Err(e) => {
-                        switchboard_log::log!("media: video decode failed: {e:#}");
-                        // Stop decoding this stream; position keeps running.
-                        self.dec.eof = true;
+                        self.recover(&e.context("video decode failed"));
                         Duration::from_millis(50)
                     }
                 }
@@ -515,80 +574,199 @@ impl VideoWorker {
         }
     }
 
+    fn dec(&mut self) -> Result<&mut VideoDecoder> {
+        self.dec.as_mut().ok_or_else(|| anyhow!("the video decoder is closed"))
+    }
+
+    fn ended(&self) -> bool {
+        self.dec.as_ref().is_none_or(|d| d.eof)
+    }
+
+    /// Reopens the decoder after a lost device. Any other failure, or too
+    /// many losses in a row, leaves the last picture up and the clock running.
+    fn recover(&mut self, why: &anyhow::Error) {
+        switchboard_log::log!("media: {why:#}");
+        let lost = self.dec.as_ref().is_none_or(VideoDecoder::device_lost);
+        if !lost {
+            if let Some(d) = &mut self.dec {
+                d.eof = true;
+            }
+            return;
+        }
+        self.ahead.clear();
+        self.held = None;
+        self.dec = None;
+        if let Output::Surface(s, _) = &self.output {
+            s.release();
+        }
+        if self.recovered_at.elapsed() > RECOVERY_WINDOW {
+            self.recoveries = 0;
+        }
+        let (w, h, fps) = self.source;
+        while self.recoveries < RECOVERY_LIMIT {
+            self.recoveries += 1;
+            self.recovered_at = Instant::now();
+            self.shared.video_wake.wait(RECOVERY_DELAY * self.recoveries);
+            if self.shared.lock().quit {
+                return;
+            }
+            let reopened = VideoDecoder::open(&self.path, w, h, fps, self.size.0, self.size.1, Purpose::Playback).and_then(|d| {
+                if !d.hardware {
+                    self.output = Output::Frames;
+                }
+                self.dec = Some(d);
+                self.seen_seek = self.shared.lock().seek.epoch;
+                let ms = self.shared.position_ms();
+                self.seek_to(SeekReq { epoch: self.seen_seek, ms, exact: true })
+            });
+            match reopened {
+                Ok(()) => {
+                    switchboard_log::log!("media: video decoder reopened after a graphics reset");
+                    return;
+                }
+                Err(e) => {
+                    switchboard_log::log!("media: couldn't reopen the video decoder: {e:#}");
+                    self.ahead.clear();
+                    self.held = None;
+                    self.dec = None;
+                }
+            }
+        }
+    }
+
+    fn depth(&self) -> usize {
+        if matches!(self.output, Output::Frames) { AHEAD_FRAMES } else { self.dec.as_ref().map_or(AHEAD_FRAMES, VideoDecoder::queue_depth) }
+    }
+
+    fn queue(&mut self, picture: Decoded) -> Result<()> {
+        let picture = self.dec()?.keep(picture)?;
+        let ticket = match self.output {
+            Output::Frames => self.dec()?.submit(&picture)?,
+            _ => None,
+        };
+        self.ahead.push_back(Queued { picture, ticket });
+        Ok(())
+    }
+
+    fn publish_due(&mut self) -> Result<()> {
+        let pos = self.shared.position_ms();
+        let mut newest: Option<Queued> = None;
+        while self.ahead.front().is_some_and(|q| q.picture.pts_ms <= pos + 0.5) {
+            if let Some(skipped) = std::mem::replace(&mut newest, self.ahead.pop_front()) {
+                self.discard(skipped);
+            }
+        }
+        newest.map_or(Ok(()), |q| self.publish(q))
+    }
+
     /// Publishes due frames and keeps the queue full. Returns how long to
     /// sleep before the next frame is due.
     fn advance(&mut self) -> Result<Duration> {
-        let pos = self.shared.position_ms();
-        let mut newest = None;
-        while self.ahead.front().is_some_and(|f| f.source_ms <= pos + 0.5) {
-            if let Some(old) = newest.replace(self.ahead.pop_front().unwrap()) {
-                self.recycle(old);
-            }
-        }
-        if let Some(f) = newest {
-            self.publish(f);
-        }
         let rate = self.shared.lock().rate;
-        while self.ahead.len() < AHEAD && !self.dec.eof {
+        loop {
+            self.publish_due()?;
+            if self.ahead.len() >= self.depth() || self.ended() {
+                break;
+            }
             if self.seek_pending() {
                 return Ok(Duration::ZERO);
             }
-            let Some(d) = self.dec.next()? else { break };
+            let Some(d) = self.dec()?.next()? else { break };
             self.decoded_ms = d.pts_ms;
             let pos = self.shared.position_ms();
             if d.pts_ms + d.duration_ms <= pos {
                 let gap = CATCHUP_SEEK_MS * rate.max(1.0);
                 if pos - d.pts_ms > gap && pos - self.last_catchup_ms >= gap {
                     self.last_catchup_ms = pos;
-                    self.dec.seek(pos)?;
-                    continue;
+                    self.dec()?.seek(pos)?;
+                } else if self.last_publish.elapsed() >= LATE_FRAME_INTERVAL {
+                    self.publish(Queued { picture: d, ticket: None })?;
                 }
-                if self.last_publish.elapsed() < LATE_FRAME_INTERVAL {
-                    continue;
-                }
-                let frame = Arc::new(self.dec.render(&d, self.pool.pop())?);
-                self.publish(frame);
                 continue;
             }
-            let frame = Arc::new(self.dec.render(&d, self.pool.pop())?);
-            if frame.source_ms <= pos + 0.5 {
-                self.publish(frame);
-            } else {
-                self.ahead.push_back(frame);
-            }
+            self.queue(d)?;
         }
         let pos = self.shared.position_ms();
         Ok(match self.ahead.front() {
-            Some(f) => Duration::from_secs_f64(((f.source_ms - pos) / rate).clamp(1.0, 50.0) / 1000.0),
+            Some(q) => Duration::from_secs_f64(((q.picture.pts_ms - pos) / rate).clamp(0.3, 50.0) / 1000.0),
             // End of video while the clock runs on (audio may be longer).
             None => Duration::from_millis(50),
         })
     }
 
-    /// Applies a new frame size. Paused: decodes the shown frame again so the
-    /// new size appears at once. Playing: drops queued frames so the next
-    /// ones are rendered at the new size (the software path re-seeks, as its
-    /// output type change resets the stream).
+    /// Applies a new frame size. The picture on screen and the queued ones
+    /// are scaled again; the software path has to decode them again, as its
+    /// output type change resets the stream.
     fn resize(&mut self, w: u32, h: u32, playing: bool) -> Result<()> {
-        let hardware = self.dec.hardware;
-        let before = (self.dec.width, self.dec.height);
-        self.dec.set_output_size(w, h)?;
-        if (self.dec.width, self.dec.height) == before {
-            return Ok(());
+        self.size = (w, h);
+        let dec = self.dec()?;
+        let before = (dec.width, dec.height);
+        let hardware = dec.hardware;
+        if hardware {
+            self.drop_tickets();
+        }
+        let dec = self.dec()?;
+        dec.set_output_size(w, h)?;
+        if (dec.width, dec.height) == before {
+            return self.submit_queued();
         }
         self.pool.clear();
-        self.clear_ahead();
-        if playing && hardware {
-            return Ok(());
+        if hardware {
+            self.submit_queued()?;
+            return self.show_held();
         }
-        let target = match self.shared.frame.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            Some(f) => f.source_ms,
-            None => self.shared.position_ms(),
+        let target = match &self.held {
+            Some(d) if !playing => d.pts_ms,
+            _ => self.shared.position_ms(),
         };
-        let target = if playing { self.shared.position_ms() } else { target };
+        self.ahead.clear();
+        self.held = None;
         // Force a real seek: decoding on from here would skip the shown frame.
         self.decoded_ms = f64::INFINITY;
         self.seek_to(SeekReq { epoch: self.seen_seek, ms: target, exact: true })
+    }
+
+    fn switch_output(&mut self, output: Output) -> Result<()> {
+        if !self.dec()?.hardware {
+            return Ok(());
+        }
+        self.drop_tickets();
+        self.output = output;
+        if !matches!(self.output, Output::Frames) {
+            self.pool.clear();
+            *self.shared.frame.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        self.show_held()?;
+        self.submit_queued()
+    }
+
+    fn show_held(&mut self) -> Result<()> {
+        match self.held.take() {
+            Some(picture) => self.publish(Queued { picture, ticket: None }),
+            None => Ok(()),
+        }
+    }
+
+    fn drop_tickets(&mut self) {
+        let Some(dec) = &mut self.dec else { return };
+        for q in &mut self.ahead {
+            if let Some(t) = q.ticket.take() {
+                dec.discard(t);
+            }
+        }
+    }
+
+    fn submit_queued(&mut self) -> Result<()> {
+        if !matches!(self.output, Output::Frames) {
+            return Ok(());
+        }
+        let dec = self.dec.as_mut().ok_or_else(|| anyhow!("the video decoder is closed"))?;
+        for q in self.ahead.iter_mut().take(AHEAD_FRAMES) {
+            if q.ticket.is_none() {
+                q.ticket = dec.submit(&q.picture)?;
+            }
+        }
+        Ok(())
     }
 
     fn seek_pending(&self) -> bool {
@@ -601,95 +779,97 @@ impl VideoWorker {
         let target = req.ms;
         if req.exact {
             // Already queued? (A later queued frame proves frame i covers the target.)
-            if let Some(i) = self.ahead.iter().rposition(|f| f.source_ms <= target + 0.5)
+            if let Some(i) = self.ahead.iter().rposition(|q| q.picture.pts_ms <= target + 0.5)
                 && i + 1 < self.ahead.len()
             {
-                let mut f = None;
-                for _ in 0..=i {
-                    if let Some(old) = f.replace(self.ahead.pop_front().unwrap()) {
-                        self.recycle(old);
+                for _ in 0..i {
+                    if let Some(q) = self.ahead.pop_front() {
+                        self.discard(q);
                     }
                 }
-                self.publish(f.unwrap());
-                return Ok(());
+                return match self.ahead.pop_front() {
+                    Some(q) => self.publish(q),
+                    None => Ok(()),
+                };
             }
-            // On screen with nothing decoded in between?
-            let shown = self.shared.frame.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|f| f.source_ms);
-            if let Some(s) = shown
-                && s <= target + 0.5
-                && self.ahead.front().is_some_and(|f| f.source_ms > target + 0.5)
-            {
+            // On screen already?
+            let next = self.ahead.front().map(|q| q.picture.pts_ms);
+            if self.held.as_ref().is_some_and(|d| d.pts_ms <= target + 0.5 && next.unwrap_or(d.pts_ms + d.duration_ms) > target + 0.5) {
                 return Ok(());
             }
         }
         self.clear_ahead();
         // Short hop forward (frame stepping, play after scrub): decode on
         // from where we are instead of seeking back to the keyframe.
-        let forward = req.exact && target >= self.decoded_ms && target - self.decoded_ms < FORWARD_SEEK_MS && !self.dec.eof;
+        let forward = req.exact && target >= self.decoded_ms && target - self.decoded_ms < FORWARD_SEEK_MS && !self.ended();
         if !forward {
-            self.dec.seek(target)?;
+            self.dec()?.seek(target)?;
         }
         let mut prev: Option<Decoded> = None;
         loop {
             if req.epoch != 0 && self.seek_pending() {
                 // A newer seek replaces this one; show what we have so drags
                 // still give feedback.
-                if let Some(p) = prev.take() {
-                    let f = Arc::new(self.dec.render(&p, self.pool.pop())?);
-                    self.publish(f);
-                }
-                return Ok(());
+                return self.publish_picture(prev);
             }
-            let Some(d) = self.dec.next()? else {
-                if let Some(p) = prev {
-                    let f = Arc::new(self.dec.render(&p, self.pool.pop())?);
-                    self.publish(f);
-                }
-                return Ok(());
+            let Some(d) = self.dec()?.next()? else {
+                return self.publish_picture(prev);
             };
             self.decoded_ms = d.pts_ms;
-            if !req.exact || d.pts_ms + d.duration_ms > target + 0.5 {
-                if req.exact && d.pts_ms > target + 0.5 {
-                    // Overshot (gap or seek landed late): show the previous
-                    // frame and keep this one queued.
-                    let next = Arc::new(self.dec.render(&d, self.pool.pop())?);
-                    if let Some(p) = prev {
-                        let f = Arc::new(self.dec.render(&p, self.pool.pop())?);
-                        self.publish(f);
-                        self.ahead.push_back(next);
-                    } else {
-                        self.publish(next);
-                    }
-                } else {
-                    let f = Arc::new(self.dec.render(&d, self.pool.pop())?);
-                    self.publish(f);
-                }
-                return Ok(());
+            if req.exact && d.pts_ms + d.duration_ms <= target + 0.5 {
+                prev = Some(d);
+                continue;
             }
-            prev = Some(d);
+            // Overshot (gap or seek landed late): show the previous frame
+            // and keep this one queued.
+            if req.exact && d.pts_ms > target + 0.5 && prev.is_some() {
+                self.publish_picture(prev)?;
+                return self.queue(d);
+            }
+            return self.publish_picture(Some(d));
         }
     }
 
-    fn publish(&mut self, f: Arc<Frame>) {
+    fn publish_picture(&mut self, picture: Option<Decoded>) -> Result<()> {
+        picture.map_or(Ok(()), |picture| self.publish(Queued { picture, ticket: None }))
+    }
+
+    fn publish(&mut self, q: Queued) -> Result<()> {
         self.last_publish = Instant::now();
-        let old = self.shared.frame.lock().unwrap_or_else(|e| e.into_inner()).replace(f);
-        if let Some(old) = old {
-            self.recycle(old);
+        if let Output::Surface(surface, painter) = self.output.clone() {
+            match self.dec()?.present(&q.picture, &surface, painter.as_deref()) {
+                Ok(()) => {}
+                Err(e) if self.dec()?.device_lost() => return Err(e),
+                Err(e) => {
+                    switchboard_log::log!("media: preview surface unavailable, copying frames instead: {e:#}");
+                    surface.mark_failed();
+                    self.output = Output::Frames;
+                }
+            }
         }
+        if matches!(self.output, Output::Frames) {
+            let reuse = self.pool.pop();
+            let frame = Arc::new(self.dec()?.collect(&q.picture, q.ticket, reuse)?);
+            let old = self.shared.frame.lock().unwrap_or_else(|e| e.into_inner()).replace(frame);
+            if let Some(Ok(old)) = old.map(Arc::try_unwrap)
+                && self.pool.len() < 2
+            {
+                self.pool.push(old.rgba);
+            }
+        }
+        self.held = Some(self.dec()?.keep(q.picture)?);
         self.shared.notify_frame();
+        Ok(())
     }
 
     fn clear_ahead(&mut self) {
-        while let Some(f) = self.ahead.pop_front() {
-            self.recycle(f);
-        }
+        self.drop_tickets();
+        self.ahead.clear();
     }
 
-    fn recycle(&mut self, f: Arc<Frame>) {
-        if self.pool.len() < 2
-            && let Ok(frame) = Arc::try_unwrap(f)
-        {
-            self.pool.push(frame.rgba);
+    fn discard(&mut self, q: Queued) {
+        if let (Some(t), Some(dec)) = (q.ticket, &mut self.dec) {
+            dec.discard(t);
         }
     }
 }
@@ -700,7 +880,7 @@ struct AudioWorker {
     shared: Arc<Shared>,
     /// Indexed like `MediaInfo::tracks`; None if a track can't be decoded.
     tracks: Vec<Option<TrackReader>>,
-    out: Option<Output>,
+    out: Option<audio::Output>,
     /// Gains at the end of the previous block (ramp start).
     prev_gain: Vec<f32>,
     prev_master: f32,
@@ -795,7 +975,7 @@ impl AudioWorker {
         if let Some(o) = self.out.as_mut() {
             o.stop_and_flush();
         } else {
-            self.out = Some(Output::open()?);
+            self.out = Some(audio::Output::open()?);
         }
         let start_frame = audio::ms_to_frame(start_ms);
         for t in self.tracks.iter_mut().flatten() {
@@ -982,6 +1162,7 @@ mod tests {
             range_end: None,
             duration_ms: duration,
             resize: None,
+            output: None,
         }
     }
 

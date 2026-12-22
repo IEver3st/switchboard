@@ -2,8 +2,10 @@
 //! project actions, preview, transport, timeline, and an inspector.
 
 pub mod playback;
+pub mod captions;
 mod inspector;
-mod preview;
+mod moments;
+pub mod preview;
 pub mod state;
 mod timeline;
 mod waves;
@@ -15,6 +17,7 @@ use std::sync::Arc;
 use egui::{Align, CornerRadius, Frame, Layout, Margin, RichText, Sense, Stroke, Ui, vec2};
 use switchboard_media::MediaInfo;
 use switchboard_project::{Canvas, Project, now_ms};
+use windows::Win32::Foundation::HWND;
 
 use super::library::duration_label;
 use super::theme::*;
@@ -28,7 +31,9 @@ use state::EditState;
 pub enum Tab {
     Edit,
     Audio,
+    Captions,
     Music,
+    Moments,
 }
 
 #[derive(Clone, PartialEq)]
@@ -43,6 +48,7 @@ pub struct Editor {
     pub playback: Playback,
     /// Clip id (file name) to path, for every clip the project uses.
     pub paths: HashMap<String, PathBuf>,
+    held: Vec<std::fs::File>,
     pub infos: HashMap<String, MediaInfo>,
     pub waveforms: HashMap<String, Arc<Vec<Vec<f32>>>>,
     waves: waves::Waves,
@@ -67,16 +73,19 @@ pub struct Editor {
     /// Library thumbnails and titles for the clips in the project (set each frame).
     pub thumbs: HashMap<String, egui::TextureId>,
     pub clip_titles: HashMap<String, String>,
+    pub moments: moments::Moments,
+    pub caption_panel: captions::CaptionPanel,
     /// "Add clips" dialog: search text and chosen clip files.
     pub adding: Option<(String, Vec<String>)>,
 }
 
 impl Editor {
-    pub fn new(project: Project, paths: HashMap<String, PathBuf>, ctx: &egui::Context) -> Editor {
+    pub fn new(project: Project, paths: HashMap<String, PathBuf>, ctx: &egui::Context, window: Option<HWND>) -> Editor {
         let mut e = Editor {
             state: EditState::new(project),
-            playback: Playback::new(ctx),
+            playback: Playback::new(ctx, window),
             paths,
+            held: Vec::new(),
             infos: HashMap::new(),
             waveforms: HashMap::new(),
             waves: waves::Waves::new(ctx),
@@ -97,6 +106,8 @@ impl Editor {
             snap_at: 0.0,
             thumbs: HashMap::new(),
             clip_titles: HashMap::new(),
+            moments: Default::default(),
+            caption_panel: Default::default(),
             adding: None,
         };
         let ids: Vec<String> = e.state.project.segments.iter().map(|s| s.clip_id.clone()).collect();
@@ -111,6 +122,10 @@ impl Editor {
         let paths = e.paths.clone();
         e.playback.seek(&project, &paths, 0.0, true);
         e
+    }
+
+    pub fn preview_pixels(&self) -> [usize; 2] {
+        self.preview.pixels()
     }
 
     pub fn project(&self) -> &Project {
@@ -182,7 +197,13 @@ impl App {
             .collect();
         // Opening creates the draft, as in the old app.
         let _ = self.store.save(project.clone(), now_ms());
-        self.editor = Some(Editor::new(project, paths, &self.ctx));
+        let mut ed = Editor::new(project, paths, &self.ctx, self.chrome.hwnd());
+        ed.held = ed.paths.values().filter(|p| self.lib.clips.iter().any(|c| c.session && c.path == **p)).filter_map(|p| super::library::hold(p)).collect();
+        self.load_moments(&mut ed);
+        if ed.moments.session {
+            ed.tab = Tab::Moments;
+        }
+        self.editor = Some(ed);
         self.page = Page::Editor;
         self.popover = false;
     }
@@ -203,6 +224,8 @@ impl App {
             return;
         };
         ed.poll_waveforms();
+        ed.poll_captions();
+        self.poll_search(&mut ed);
         // Library thumbnails and titles for the timeline and inspector.
         for s in ed.state.project.segments.clone() {
             if let Some(path) = ed.paths.get(&s.clip_id).cloned() {
@@ -225,7 +248,10 @@ impl App {
             });
         }
         let inspector_w = if ed.inspector && !ed.fullscreen { 320.0 } else { 0.0 };
-        let avail = ui.available_rect_before_wrap();
+        let mut avail = ui.available_rect_before_wrap();
+        if ed.fullscreen {
+            avail.min.y += super::chrome::BAR_H;
+        }
         let timeline_h = if ed.fullscreen { 0.0 } else { timeline::height(&ed) };
         let transport_h = 48.0;
         let main = egui::Rect::from_min_max(avail.min, egui::pos2(avail.max.x - inspector_w, avail.max.y));
@@ -233,7 +259,13 @@ impl App {
         let transport_rect = egui::Rect::from_min_size(egui::pos2(main.min.x + 16.0, preview_rect.bottom()), vec2(main.width() - 32.0, transport_h));
         let timeline_rect = egui::Rect::from_min_max(egui::pos2(main.min.x + 16.0, transport_rect.bottom()), egui::pos2(main.max.x - 16.0, main.max.y - 12.0));
 
+        let shown = ed.playback.frame_seq();
         ed.preview_ui(ui, preview_rect);
+        if ed.playback.frame_seq() != shown
+            && let (Some(b), Some(ms)) = (&mut self.bench, ed.playback.frame_ms())
+        {
+            b.frame_shown(ms);
+        }
         ui.scope_builder(egui::UiBuilder::new().max_rect(transport_rect).layout(Layout::left_to_right(Align::Center)), |ui| {
             transport(ui, &mut ed);
         });
@@ -262,11 +294,13 @@ impl App {
         }
         self.discard_dialog(&ctx, &mut ed, &mut close);
         self.add_clips_dialog(&ctx, &mut ed);
-        if close {
-            self.editor = Some(ed);
+        self.vertical_dialog(&ctx, &mut ed);
+        self.editor = Some(ed);
+        if let Some(next) = self.open_next.take() {
             self.close_editor();
-        } else {
-            self.editor = Some(ed);
+            self.open_project(next);
+        } else if close {
+            self.close_editor();
         }
     }
 
@@ -370,7 +404,7 @@ impl App {
     }
 
     fn editor_keys(&mut self, ctx: &egui::Context, ed: &mut Editor) {
-        if ctx.egui_wants_keyboard_input() || self.share.is_some() || ed.confirm_discard {
+        if ctx.egui_wants_keyboard_input() || self.share.is_some() || self.vertical.is_some() || ed.confirm_discard {
             return;
         }
         let fps = ed.selected_info().map(|i| i.fps).filter(|f| *f > 0.0).unwrap_or(60.0);
@@ -381,6 +415,19 @@ impl App {
         if alt_left || alt_right {
             ed.state.move_segment(ed.state.selected, if alt_left { -1 } else { 1 });
             ed.after_edit();
+        }
+        let (mark, before, after) = ctx.input_mut(|i| {
+            (
+                i.consume_key(egui::Modifiers::NONE, egui::Key::M),
+                i.consume_key(egui::Modifiers::COMMAND, egui::Key::ArrowLeft),
+                i.consume_key(egui::Modifiers::COMMAND, egui::Key::ArrowRight),
+            )
+        });
+        if mark {
+            self.add_moment(ed);
+        }
+        if before || after {
+            ed.step_moment(after);
         }
         let (set_in, set_out) = ctx.input_mut(|i| {
             (i.consume_key(egui::Modifiers::NONE, egui::Key::I), i.consume_key(egui::Modifiers::NONE, egui::Key::O))
@@ -401,14 +448,14 @@ impl App {
                 }
             }
         }
-        let (space, s, del, undo, redo, home, end, left, right, esc, shift) = ctx.input_mut(|i| {
+        let (space, s, del, redo, undo, home, end, left, right, esc, shift) = ctx.input_mut(|i| {
             (
                 i.consume_key(egui::Modifiers::NONE, egui::Key::Space),
                 i.consume_key(egui::Modifiers::NONE, egui::Key::S),
                 i.consume_key(egui::Modifiers::NONE, egui::Key::Delete),
-                i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z),
                 i.consume_key(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Z)
                     || i.consume_key(egui::Modifiers::COMMAND, egui::Key::Y),
+                i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z),
                 i.consume_key(egui::Modifiers::NONE, egui::Key::Home),
                 i.consume_key(egui::Modifiers::NONE, egui::Key::End),
                 i.key_pressed(egui::Key::ArrowLeft),
@@ -704,14 +751,14 @@ fn transport(ui: &mut Ui, ed: &mut Editor) {
 
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         if icon_button(ui, icon::ZOOM_IN, "Zoom in", false).clicked() {
-            ed.zoom = (ed.zoom * 1.5).min(32.0);
+            ed.zoom_to(ed.zoom * 1.5);
         }
         if button(ui, Kind::Ghost, None, "Fit", true).clicked() {
             ed.zoom = 1.0;
             ed.view_start = 0.0;
         }
         if icon_button(ui, icon::ZOOM_OUT, "Zoom out", false).clicked() {
-            ed.zoom = (ed.zoom / 1.5).max(1.0);
+            ed.zoom_to(ed.zoom / 1.5);
         }
         let (sep, _) = ui.allocate_exact_size(vec2(9.0, 22.0), Sense::hover());
         ui.painter().vline(sep.center().x, sep.y_range(), Stroke::new(1.0, BORDER));
@@ -730,12 +777,8 @@ fn transport(ui: &mut Ui, ed: &mut Editor) {
     });
 }
 
-fn precise(ms: f64) -> String {
+pub(super) fn precise(ms: f64) -> String {
     let ms = ms.max(0.0).round() as u64;
-    format!("{}:{:02}.{:03}", ms / 60_000, ms / 1000 % 60, ms % 1000)
-}
-
-#[allow(dead_code)]
-fn _labels() -> String {
-    duration_label(0.0)
+    let (h, m, s, ms) = (ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000);
+    if h > 0 { format!("{h}:{m:02}:{s:02}.{ms:03}") } else { format!("{m}:{s:02}.{ms:03}") }
 }

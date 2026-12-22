@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use switchboard_capture::{AppChoice, EngineConfig, Quality, VideoCodec};
+use switchboard_project::{CaptionStyle, Facecam};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -30,6 +31,14 @@ pub struct Settings {
     /// Write `<clip>.cursor.json` (pointer path and clicks) beside each clip.
     pub cursor_track: bool,
     pub hotkey: String,
+    pub record_hotkey: String,
+    pub voice_save: bool,
+    pub voice_phrase: String,
+    pub session_video: SessionVideo,
+    pub session_limit_gb: Option<u32>,
+    pub record_apps: Vec<switchboard_capture::AppChoice>,
+    pub caption_language: String,
+    pub vertical_clips: VerticalClips,
     pub clips_dir: Option<PathBuf>,
     pub show_toast: bool,
     pub start_with_windows: bool,
@@ -40,6 +49,42 @@ pub struct Settings {
     pub auto_update: bool,
     /// On-screen 9:16 framing guide for short-form content.
     pub vertical_guide: VerticalGuide,
+}
+
+const SMALLER_FPS: u32 = 60;
+const SMALLER_HEIGHT: u32 = 1080;
+const SESSION_RING_SECONDS: u32 = 30;
+const SMALLEST_SESSION_LIMIT_GB: u32 = 10;
+const MAX_RECORD_APPS: usize = 50;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SessionVideo {
+    #[default]
+    SameAsReplay,
+    Smaller,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VerticalLayout {
+    #[default]
+    Gameplay,
+    WholeScreen,
+    Facecam,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VerticalClips {
+    pub layout: VerticalLayout,
+    pub side: f64,
+    pub facecam: Facecam,
+    pub captions: Option<CaptionStyle>,
+}
+
+impl Default for VerticalClips {
+    fn default() -> Self {
+        VerticalClips { layout: VerticalLayout::default(), side: 0.5, facecam: Facecam::default(), captions: None }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,6 +171,14 @@ impl Default for Settings {
             cursor: false,
             cursor_track: true,
             hotkey: "Ctrl+Shift+F10".into(),
+            record_hotkey: "Ctrl+Shift+F9".into(),
+            voice_save: false,
+            voice_phrase: crate::voice::DEFAULT_PHRASE.into(),
+            session_video: SessionVideo::default(),
+            session_limit_gb: None,
+            record_apps: Vec::new(),
+            caption_language: crate::transcribe::windows_language(),
+            vertical_clips: VerticalClips::default(),
             clips_dir: None,
             show_toast: true,
             start_with_windows: false,
@@ -166,6 +219,9 @@ impl Settings {
         self.auto_capture = self.auto_capture.sanitized();
         self.default_levels = self.default_levels.map(|v| v.min(100));
         self.vertical_guide = self.vertical_guide.sanitized();
+        self.session_limit_gb = self.session_limit_gb.map(|gb| gb.max(SMALLEST_SESSION_LIMIT_GB));
+        self.record_apps.truncate(MAX_RECORD_APPS);
+        self.voice_phrase = crate::voice::clean_phrase(&self.voice_phrase);
         self
     }
 
@@ -190,6 +246,27 @@ impl Settings {
             self.chat_device.clone(),
             self.mic_device.clone(),
         )
+    }
+
+    pub fn session_config(&self) -> EngineConfig {
+        let same = self.engine_config();
+        match self.session_video {
+            SessionVideo::SameAsReplay => same,
+            SessionVideo::Smaller if self.fps <= SMALLER_FPS && self.resolution <= SMALLER_HEIGHT && self.quality != Quality::Ultra => same,
+            SessionVideo::Smaller => EngineConfig {
+                fps: self.fps.min(SMALLER_FPS),
+                target_height: self.resolution.min(SMALLER_HEIGHT),
+                quality: if self.quality == Quality::Ultra { Quality::High } else { self.quality },
+                replay_seconds: SESSION_RING_SECONDS,
+                cursor_track: false,
+                ..same
+            },
+        }
+    }
+
+    pub fn session_needs_own_engine(&self) -> bool {
+        let (session, replay) = (self.session_config(), self.engine_config());
+        (session.fps, session.target_height, session.quality) != (replay.fps, replay.target_height, replay.quality)
     }
 
     pub fn engine_config(&self) -> EngineConfig {

@@ -31,6 +31,7 @@ use super::theme::*;
 pub const BAR_H: f32 = 48.0;
 const BUTTON_W: f32 = 46.0;
 /// Room each page leaves free at the right of its first row.
+pub const BUTTONS_ID: &str = "window-buttons";
 pub const BUTTONS_W: f32 = BUTTON_W * 3.0;
 
 const GLYPH_MINIMIZE: &str = "\u{E921}";
@@ -54,7 +55,7 @@ pub struct Chrome {
 }
 
 impl Chrome {
-    fn hwnd(&self) -> Option<HWND> {
+    pub fn hwnd(&self) -> Option<HWND> {
         self.hwnd.map(|h| HWND(h as *mut _))
     }
 
@@ -107,7 +108,7 @@ impl Chrome {
     pub fn buttons(&self, ctx: &Context) {
         let screen = ctx.content_rect();
         let maximized = self.maximized();
-        egui::Area::new(Id::new("window-buttons"))
+        egui::Area::new(Id::new(BUTTONS_ID))
             .order(Order::Foreground)
             .fixed_pos(pos2(screen.right() - BUTTONS_W, screen.top()))
             .show(ctx, |ui| {

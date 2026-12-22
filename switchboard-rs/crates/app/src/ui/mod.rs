@@ -6,7 +6,9 @@
 //! (recorder + library toolbar) over a day-grouped clip library, with
 //! Settings as a full page.
 
+mod bench;
 mod chrome;
+mod condense;
 mod editor;
 mod grid;
 mod header;
@@ -19,7 +21,9 @@ mod share;
 mod shelf;
 mod sources;
 mod theme;
+pub(crate) mod task;
 pub(crate) mod thumbs;
+mod vertical;
 mod widgets;
 
 use std::path::PathBuf;
@@ -42,6 +46,11 @@ use widgets::{Kind, button, icon, icon_button};
 pub use review::review_shot;
 
 pub fn run() -> anyhow::Result<()> {
+    let _ = std::thread::Builder::new().name("sweep".into()).spawn(|| {
+        crate::packs::sweep();
+        crate::transcribe::sweep();
+        library::sweep_unfinished(&Settings::load().clips_dir());
+    });
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Switchboard")
         .with_app_id("switchboard")
@@ -64,8 +73,20 @@ pub fn run() -> anyhow::Result<()> {
     // per primitive, which costs 75-160 MB at 4K. Thumbnails and the preview
     // are drawn 1:1 instead, so uncached frames stay fast.
     config.caching = false;
-    egui_software_backend::run_app_with_software_backend(config, |ctx| App::new(ctx, None))
+    egui_software_backend::run_app_with_software_backend(config, |ctx| {
+        let mut app = App::new(ctx, None);
+        app.bench = bench::PlayBench::from_env();
+        if app.bench.is_some() {
+            app.store = Store::open(&std::env::temp_dir().join(format!("switchboard-bench-{}", std::process::id())));
+        }
+        app
+    })
         .map_err(|e| anyhow!("{e:?}"))
+}
+
+pub(crate) fn icon_rgba() -> Option<(Vec<u8>, u32, u32)> {
+    let i = load_icon();
+    (i.rgba.len() == (i.width * i.height * 4) as usize).then_some((i.rgba, i.width, i.height))
 }
 
 fn load_icon() -> egui::IconData {
@@ -107,7 +128,7 @@ pub(crate) struct App {
     notice: Option<Notice>,
     /// Settings as last confirmed by the service, or as just requested.
     draft: Option<Settings>,
-    recording_hotkey: bool,
+    recording_hotkey: Option<settings_page::Shortcut>,
     hotkey_hint: Option<String>,
     folder_pick: Option<mpsc::Receiver<Option<PathBuf>>>,
     reconnect_at: Option<Instant>,
@@ -126,8 +147,12 @@ pub(crate) struct App {
     /// Draft whose discard is awaiting confirmation in its menu.
     /// The open export dialog, if any.
     share: Option<share::Share>,
+    condense: Option<condense::Condense>,
+    vertical: Option<vertical::Vertical>,
+    vertical_work: Option<vertical::VerticalWork>,
     /// The clip or montage being edited.
     editor: Option<editor::Editor>,
+    open_next: Option<Project>,
     /// Esc was pressed in the editor.
     close_requested: bool,
     ctx: egui::Context,
@@ -148,6 +173,7 @@ pub(crate) struct App {
     /// Review renders can pin the library to a fixed folder.
     pinned_dir: Option<PathBuf>,
     apps: sources::Apps,
+    bench: Option<bench::PlayBench>,
 }
 
 impl Drop for App {
@@ -159,7 +185,11 @@ impl Drop for App {
 
 impl egui_software_backend::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _backend: &mut egui_software_backend::SoftwareBackend) {
+        let started = Instant::now();
         self.draw(ui);
+        if let Some(b) = &mut self.bench {
+            b.pass(started.elapsed());
+        }
     }
 }
 
@@ -180,7 +210,8 @@ impl App {
             confirm_delete: None,
             notice: None,
             draft: None,
-            recording_hotkey: false,
+            recording_hotkey: None,
+            open_next: None,
             hotkey_hint: None,
             folder_pick: None,
             reconnect_at: None,
@@ -193,6 +224,9 @@ impl App {
             montage_intent: false,
             rename: None,
             share: None,
+            condense: None,
+            vertical: None,
+            vertical_work: None,
             editor: None,
             close_requested: false,
             ctx: ctx.clone(),
@@ -205,6 +239,7 @@ impl App {
             update_dismissed: None,
             pinned_dir,
             apps: Default::default(),
+            bench: None,
         }
     }
 
@@ -213,6 +248,8 @@ impl App {
         self.chrome.frame(&ctx, self.windowed);
         self.lib.begin_frame();
         self.pump(&ctx);
+        self.poll_vertical();
+        self.bench_step(&ctx);
         self.shortcuts(&ctx);
         Frame::new().fill(BACKGROUND).show(ui, |ui| {
             ui.set_min_size(ui.available_size());
@@ -233,6 +270,10 @@ impl App {
         self.delete_dialog(&ctx);
         self.rename_dialog(&ctx);
         self.share_dialog(&ctx);
+        self.condense_dialog(&ctx);
+        if let Some(ed) = &mut self.editor {
+            ed.playback.end_pass();
+        }
     }
 
     fn conn(&self) -> Conn {
@@ -247,7 +288,11 @@ impl App {
                     self.lib.refresh();
                     let text = match &clip.cursor_error {
                         Some(e) => format!("Clip saved without its cursor track: {e}"),
-                        None => format!("Clip saved \u{b7} {}", duration_label(clip.seconds as f64)),
+                        None => {
+                            let file = clip.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                            let what = if self.lib.find(&file).is_some_and(|c| c.session) { "Session" } else { "Clip" };
+                            format!("{what} saved \u{b7} {}", duration_label(clip.seconds as f64))
+                        }
                     };
                     self.notice = Some(Notice {
                         ok: clip.cursor_error.is_none(),
@@ -264,21 +309,32 @@ impl App {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
                 Event::Restarting => {
+                    self.condense_interrupted();
                     self.recover_until = Some(Instant::now() + Duration::from_secs(12));
                     self.reconnect_at = Some(Instant::now() + Duration::from_millis(600));
                 }
                 Event::Shutdown if self.restarting => self.restart_at = Some(Instant::now() + Duration::from_millis(900)),
                 Event::Shutdown => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-                Event::LibraryChanged => self.lib.reload_index(),
+                Event::LibraryChanged => {
+                    self.lib.reload_index();
+                    if let Some(mut ed) = self.editor.take() {
+                        self.load_moments(&mut ed);
+                        self.editor = Some(ed);
+                    }
+                }
+                Event::SessionCondensed { file, parts, problem } => self.condensed(&file, &parts, problem),
                 Event::State { .. } => {}
             }
+        }
+        if matches!(self.link.conn(), Conn::Offline) {
+            self.condense_interrupted();
         }
         self.state = self.review_state.clone().or_else(|| self.link.state());
         if let Some(state) = &self.state {
             if self.pinned_dir.is_none() {
                 self.lib.set_dir(state.settings.clips_dir());
             }
-            if !self.recording_hotkey {
+            if self.recording_hotkey.is_none() {
                 self.draft = Some(state.settings.clone());
             }
         }
@@ -333,7 +389,7 @@ impl App {
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        if self.recording_hotkey || self.confirm_delete.is_some() || self.rename.is_some() || self.share.is_some() {
+        if self.recording_hotkey.is_some() || self.confirm_delete.is_some() || self.rename.is_some() || self.share.is_some() || self.condense.is_some() {
             return;
         }
         let typing = ctx.egui_wants_keyboard_input();
@@ -558,6 +614,7 @@ impl App {
         let (ok, text, path, undo) = (n.ok, n.text.clone(), n.path.clone(), n.undo.clone());
         let mut close = false;
         let mut restore = None;
+        let mut edit = None;
         egui::Area::new(egui::Id::new("notice"))
             .order(egui::Order::Foreground)
             .anchor(Align2::LEFT_BOTTOM, Vec2::new(GUTTER, -GUTTER))
@@ -576,6 +633,10 @@ impl App {
                                 .on_hover_text(&text);
                             ui.add_space(6.0);
                             if let Some(p) = &path {
+                                if self.lib.clips.iter().any(|c| &c.path == p) && button(ui, Kind::Ghost, None, "Edit", true).clicked() {
+                                    edit = Some(p.clone());
+                                    close = true;
+                                }
                                 if button(ui, Kind::Ghost, None, "Play", true).clicked() {
                                     App::open_clip(p);
                                 }
@@ -597,6 +658,12 @@ impl App {
             });
         if close {
             self.notice = None;
+        }
+        if let Some(p) = edit {
+            if self.editor.is_some() {
+                self.close_editor();
+            }
+            self.open_editor(&p);
         }
         if let Some(p) = restore {
             let _ = self.store.save(*p, now_ms());

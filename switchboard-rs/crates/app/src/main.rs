@@ -13,18 +13,24 @@ mod diagnostics;
 mod ffmpeg_setup;
 mod guide;
 mod library_index;
+mod listen;
 mod media_client;
 mod media_host;
 mod migrate;
+mod packs;
 mod pipe;
+mod preview_surface;
 mod protocol;
+mod scene;
 mod service;
 mod settings;
 mod shell;
 mod toast;
+mod transcribe;
 mod tray;
 mod ui;
 mod update;
+mod voice;
 
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
 use windows::Win32::System::Threading::CreateMutexW;
@@ -84,7 +90,8 @@ fn main() -> anyhow::Result<()> {
     start_log("service");
     switchboard_log::log!("Switchboard {} started ({})", env!("CARGO_PKG_VERSION"), protocol::BUILD);
     update::cleanup_previous();
-    if !update::is_dev_build()
+    if recovery.is_none()
+        && !update::is_dev_build()
         && let Some((_, staged)) = update::staged()
         && update::install(&staged, !background).is_ok()
     {

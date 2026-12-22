@@ -7,14 +7,17 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 
 use anyhow::Result;
+use serde::{Deserialize, Serialize};
 
 pub const MOVIE_TIMESCALE: u32 = 1000;
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Codec {
     H264 { width: u32, height: u32, sps: Vec<u8>, pps: Vec<u8> },
     Hevc { width: u32, height: u32, vps: Vec<u8>, sps: Vec<u8>, pps: Vec<u8> },
     Av1 { width: u32, height: u32, seq: Vec<u8> },
     Aac { sample_rate: u32, channels: u16, asc: Vec<u8>, bitrate: u32 },
+    Copied { entry: Vec<u8>, size: Option<(u32, u32)> },
 }
 
 impl Codec {
@@ -24,10 +27,12 @@ impl Codec {
                 Some((*width, *height))
             }
             Codec::Aac { .. } => None,
+            Codec::Copied { size, .. } => *size,
         }
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct Sample {
     pub size: u32,
     pub duration: u32,
@@ -73,10 +78,10 @@ pub fn write(path: &Path, tracks: &[Track], mut fetch: impl FnMut(usize, usize, 
     let ftyp = ftyp(tracks);
     // Chunk offsets depend on the moov size; the moov size does not depend
     // on offset values (fixed-width stco/co64), so build twice.
-    let probe = moov(tracks, &chunks, 0, large);
+    let probe = moov(tracks, &chunk_offsets(tracks.len(), &chunks, 0), large);
     let mdat_header = if large { 16 } else { 8 };
     let data_start = (ftyp.len() + probe.len()) as u64 + mdat_header;
-    let moov = moov(tracks, &chunks, data_start, large);
+    let moov = moov(tracks, &chunk_offsets(tracks.len(), &chunks, data_start), large);
     debug_assert_eq!(moov.len(), probe.len());
 
     let mut f = BufWriter::with_capacity(1 << 20, File::create(path)?);
@@ -190,7 +195,7 @@ fn container(kind: &[u8; 4], children: &[Vec<u8>]) -> Vec<u8> {
 
 const MATRIX: [u32; 9] = [0x0001_0000, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000];
 
-fn ftyp(tracks: &[Track]) -> Vec<u8> {
+pub(crate) fn ftyp(tracks: &[Track]) -> Vec<u8> {
     let mut b = B::new();
     b.bytes(b"isom").u32(0x200).bytes(b"isom").bytes(b"iso2");
     for t in tracks {
@@ -199,16 +204,44 @@ fn ftyp(tracks: &[Track]) -> Vec<u8> {
             Codec::Hevc { .. } => b.bytes(b"hvc1"),
             Codec::Av1 { .. } => b.bytes(b"av01"),
             Codec::Aac { .. } => continue,
+            Codec::Copied { ref entry, size: Some(_) } if entry.len() >= 8 => b.bytes(&entry[4..8]),
+            Codec::Copied { .. } => continue,
         };
     }
     b.bytes(b"mp41");
     b.wrap(b"ftyp")
 }
 
-fn moov(tracks: &[Track], chunks: &[Chunk], data_start: u64, large: bool) -> Vec<u8> {
+type Offsets = Vec<Vec<(u64, usize)>>;
+
+fn chunk_offsets(tracks: usize, chunks: &[Chunk], data_start: u64) -> Offsets {
+    let mut offsets: Offsets = vec![Vec::new(); tracks];
+    let mut pos = data_start;
+    for c in chunks {
+        offsets[c.track].push((pos, c.count));
+        pos += c.bytes;
+    }
+    offsets
+}
+
+impl B {
+    fn duration(&mut self, v: u64, wide: bool) -> &mut Self {
+        if wide { self.u64(v) } else { self.u32(v as u32) }
+    }
+    fn times(&mut self, wide: bool) -> &mut Self {
+        self.zeros(if wide { 16 } else { 8 })
+    }
+}
+
+fn is_wide(v: u64) -> bool {
+    v > i32::MAX as u64
+}
+
+pub(crate) fn moov(tracks: &[Track], offsets: &[Vec<(u64, usize)>], large: bool) -> Vec<u8> {
     let duration = tracks.iter().map(|t| t.presented_duration()).max().unwrap_or(0);
     let mut mvhd = B::new();
-    mvhd.full(0, 0).u32(0).u32(0).u32(MOVIE_TIMESCALE).u32(duration as u32);
+    let wide = is_wide(duration);
+    mvhd.full(wide as u8, 0).times(wide).u32(MOVIE_TIMESCALE).duration(duration, wide);
     mvhd.u32(0x0001_0000).u16(0x0100).zeros(10);
     for m in MATRIX {
         mvhd.u32(m);
@@ -216,13 +249,6 @@ fn moov(tracks: &[Track], chunks: &[Chunk], data_start: u64, large: bool) -> Vec
     mvhd.zeros(24).u32(tracks.len() as u32 + 1);
     let mut children = vec![mvhd.wrap(b"mvhd")];
 
-    // Absolute file offset of every chunk, per track.
-    let mut offsets: Vec<Vec<(u64, usize)>> = vec![Vec::new(); tracks.len()];
-    let mut pos = data_start;
-    for c in chunks {
-        offsets[c.track].push((pos, c.count));
-        pos += c.bytes;
-    }
     for (i, t) in tracks.iter().enumerate() {
         children.push(trak(t, i as u32 + 1, &offsets[i], large));
     }
@@ -232,7 +258,9 @@ fn moov(tracks: &[Track], chunks: &[Chunk], data_start: u64, large: bool) -> Vec
 fn trak(t: &Track, id: u32, chunks: &[(u64, usize)], large: bool) -> Vec<u8> {
     let video = t.codec.size().is_some();
     let mut tkhd = B::new();
-    tkhd.full(0, 3).u32(0).u32(0).u32(id).u32(0).u32(t.presented_duration() as u32);
+    let presented = t.presented_duration();
+    let wide = is_wide(presented);
+    tkhd.full(wide as u8, 3).times(wide).u32(id).u32(0).duration(presented, wide);
     tkhd.zeros(8).u16(0).u16(0).u16(if video { 0 } else { 0x0100 }).u16(0);
     for m in MATRIX {
         tkhd.u32(m);
@@ -248,7 +276,9 @@ fn trak(t: &Track, id: u32, chunks: &[(u64, usize)], large: bool) -> Vec<u8> {
     }
 
     let mut mdhd = B::new();
-    mdhd.full(0, 0).u32(0).u32(0).u32(t.timescale).u32(t.media_duration() as u32).u16(0x55c4).u16(0);
+    let media = t.media_duration();
+    let wide = is_wide(media);
+    mdhd.full(wide as u8, 0).times(wide).u32(t.timescale).duration(media, wide).u16(0x55c4).u16(0);
     let mut hdlr = B::new();
     hdlr.full(0, 0).u32(0).bytes(if video { b"vide" } else { b"soun" }).zeros(12);
     hdlr.bytes(t.name.as_bytes()).u8(0);
@@ -387,6 +417,7 @@ fn sample_entry(codec: &Codec) -> Vec<u8> {
             e.bytes(&esds(asc, *bitrate));
             e.wrap(b"mp4a")
         }
+        Codec::Copied { entry, .. } => entry.clone(),
     }
 }
 
@@ -438,45 +469,89 @@ pub fn probe_duration(path: &Path) -> Option<f64> {
     probe(path).map(|p| p.seconds)
 }
 
-/// Walks the top-level boxes to `moov` (at most 8 MiB is read) and parses
-/// the movie header and each track's header, media header and sample times.
+/// Walks the top-level boxes to `moov` and parses the movie header and each
+/// track's header, media header and sample times. The per-sample tables are
+/// stepped over, so an hours-long session costs as little as a clip.
 pub fn probe(path: &Path) -> Option<ProbeInfo> {
-    use std::io::{Read, Seek, SeekFrom};
     let mut f = File::open(path).ok()?;
+    let (start, end) = find_moov(&mut f)?;
+    parse_moov(&facts(&mut f, start, end)?)
+}
+
+pub(crate) fn read_moov(f: &mut File) -> Option<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let (start, end) = find_moov(f)?;
+    let mut moov = vec![0u8; (end - start) as usize];
+    f.seek(SeekFrom::Start(start)).ok()?;
+    f.read_exact(&mut moov).ok()?;
+    Some(moov)
+}
+
+fn find_moov(f: &mut File) -> Option<(u64, u64)> {
+    use std::io::{Read, Seek, SeekFrom};
     let len = f.metadata().ok()?.len();
     let mut pos = 0u64;
     while pos + 8 <= len {
         f.seek(SeekFrom::Start(pos)).ok()?;
         let mut h = [0u8; 16];
         f.read_exact(&mut h[..8]).ok()?;
-        let mut size = u32::from_be_bytes(h[0..4].try_into().ok()?) as u64;
-        let kind: [u8; 4] = h[4..8].try_into().ok()?;
+        let mut size = be32(&h, 0)? as u64;
         let mut header = 8;
         if size == 1 {
             f.read_exact(&mut h[8..16]).ok()?;
-            size = u64::from_be_bytes(h[8..16].try_into().ok()?);
+            size = be64(&h, 8)?;
             header = 16;
         } else if size == 0 {
             size = len - pos;
         }
-        if &kind == b"moov" {
-            let body = size.checked_sub(header)?;
-            if body > 8 << 20 {
-                return None;
-            }
-            let mut moov = vec![0u8; body as usize];
-            f.read_exact(&mut moov).ok()?;
-            return parse_moov(&moov);
-        }
-        if size < 8 {
+        if size < header || size > len - pos {
             return None;
+        }
+        if &h[4..8] == b"moov" {
+            return Some((pos + header, pos + size));
         }
         pos += size;
     }
     None
 }
 
-fn boxes(data: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
+const FACTS_LIMIT: u64 = 8 << 20;
+
+fn facts(f: &mut File, start: u64, end: u64) -> Option<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut out = Vec::new();
+    let mut pos = start;
+    while pos + 8 <= end {
+        let mut h = [0u8; 8];
+        f.seek(SeekFrom::Start(pos)).ok()?;
+        f.read_exact(&mut h).ok()?;
+        let size = be32(&h, 0)? as u64;
+        if size < 8 || pos + size > end {
+            break;
+        }
+        let kind: [u8; 4] = h[4..8].try_into().ok()?;
+        match &kind {
+            b"stsz" | b"stz2" | b"stco" | b"co64" | b"stsc" | b"stss" | b"ctts" | b"udta" => {}
+            b"trak" | b"mdia" | b"minf" | b"stbl" => {
+                let body = facts(f, pos + 8, pos + size)?;
+                out.extend_from_slice(&(body.len() as u32 + 8).to_be_bytes());
+                out.extend_from_slice(&kind);
+                out.extend_from_slice(&body);
+            }
+            _ if size > FACTS_LIMIT => {}
+            _ => {
+                let at = out.len();
+                out.extend_from_slice(&h);
+                out.resize(at + size as usize, 0);
+                f.read_exact(&mut out[at + 8..]).ok()?;
+            }
+        }
+        pos += size;
+    }
+    Some(out)
+}
+
+pub(crate) fn boxes(data: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
     let mut pos = 0usize;
     std::iter::from_fn(move || {
         if pos + 8 > data.len() {
@@ -493,11 +568,15 @@ fn boxes(data: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
     })
 }
 
-fn child<'a>(data: &'a [u8], name: &[u8; 4]) -> Option<&'a [u8]> {
+pub(crate) fn child<'a>(data: &'a [u8], name: &[u8; 4]) -> Option<&'a [u8]> {
     boxes(data).find(|(k, _)| k == name).map(|(_, b)| b)
 }
 
-fn be32(b: &[u8], at: usize) -> Option<u32> {
+pub(crate) fn be64(b: &[u8], at: usize) -> Option<u64> {
+    Some(u64::from_be_bytes(b.get(at..at + 8)?.try_into().ok()?))
+}
+
+pub(crate) fn be32(b: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_be_bytes(b.get(at..at + 4)?.try_into().ok()?))
 }
 
