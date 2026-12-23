@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use switchboard_capture::{AppChoice, EngineConfig, Quality, VideoCodec};
-use switchboard_project::{CaptionStyle, Facecam};
+use switchboard_project::{CaptionStyle, Facecam, files};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -190,21 +190,43 @@ impl Default for Settings {
     }
 }
 
+pub fn keep_damaged(path: &std::path::Path) {
+    let copy = path.with_extension(format!("invalid-{}.json", switchboard_project::now_ms()));
+    match std::fs::copy(path, &copy) {
+        Ok(_) => switchboard_log::log!("{} was damaged; the original is kept as {}", path.display(), copy.display()),
+        Err(e) => switchboard_log::log!("{} is damaged and couldn't be copied: {e}", path.display()),
+    }
+}
+
 impl Settings {
     pub fn load() -> Settings {
-        std::fs::read(settings_path())
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Settings>(&b).ok())
-            .map(|s| s.sanitized())
-            .unwrap_or_default()
+        let Ok(Some(bytes)) = files::read(&settings_path()) else { return Settings::default() };
+        serde_json::from_slice::<Settings>(&bytes).unwrap_or_else(|_| Settings::readable_part(&bytes)).sanitized()
+    }
+
+    fn readable_part(bytes: &[u8]) -> Settings {
+        let mut settings = Settings::default();
+        let Ok(serde_json::Value::Object(raw)) = serde_json::from_slice(bytes) else { return settings };
+        for (key, value) in raw {
+            let Ok(mut trial) = serde_json::to_value(&settings) else { continue };
+            trial[key] = value;
+            if let Ok(accepted) = serde_json::from_value(trial) {
+                settings = accepted;
+            }
+        }
+        settings
+    }
+
+    pub fn repair() {
+        let path = settings_path();
+        if files::read(&path).is_ok_and(|b| b.is_some_and(|b| serde_json::from_slice::<Settings>(&b).is_err())) {
+            keep_damaged(&path);
+            let _ = Settings::load().save();
+        }
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        let path = settings_path();
-        std::fs::create_dir_all(path.parent().unwrap())?;
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self).unwrap())?;
-        std::fs::rename(tmp, path)
+        files::write(&settings_path(), &serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?)
     }
 
     pub fn sanitized(mut self) -> Settings {

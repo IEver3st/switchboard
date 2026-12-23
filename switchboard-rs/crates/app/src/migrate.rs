@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow};
 use serde_json::Value;
 
-use crate::library_index::LibraryIndex;
+use crate::library_index::{LibraryIndex, clean_title};
 use crate::settings::{Settings, default_clips_dir, set_autostart};
 
 const UNINSTALL_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\SwitchboardNative";
@@ -55,13 +55,17 @@ pub fn install_from_electron_update() -> Result<()> {
     std::fs::create_dir_all(&dir)?;
     let target = dir.join("Switchboard.exe");
     let me = std::env::current_exe()?;
+    let old = dir.join("Switchboard.exe.old");
     if target.exists() {
         // A copy that is running can't be overwritten, but it can be renamed.
-        let old = dir.join("Switchboard.exe.old");
         let _ = std::fs::remove_file(&old);
         std::fs::rename(&target, &old).context("couldn't move the installed copy aside")?;
     }
-    std::fs::copy(&me, &target).context("couldn't install Switchboard")?;
+    if let Err(e) = std::fs::copy(&me, &target) {
+        let _ = std::fs::remove_file(&target);
+        let _ = std::fs::rename(&old, &target);
+        return Err(e).context("couldn't install Switchboard");
+    }
     std::process::Command::new(&target).arg("--migrate-from-electron").spawn().context("couldn't start Switchboard")?;
     Ok(())
 }
@@ -131,10 +135,10 @@ pub fn settings_from_electron(state: &Value) -> Settings {
     let mut s = Settings::default();
     let config = &state["capture"]["config"];
     if let Some(v) = config["replaySeconds"].as_u64() {
-        s.replay_seconds = v as u32;
+        s.replay_seconds = u32::try_from(v).unwrap_or(u32::MAX);
     }
     if let Some(v) = config["fps"].as_u64() {
-        s.fps = v as u32;
+        s.fps = u32::try_from(v).unwrap_or(u32::MAX);
     }
     if let Some(h) = config["hotkey"].as_str().filter(|h| !h.trim().is_empty()) {
         s.hotkey = h.to_string();
@@ -177,7 +181,7 @@ pub fn merge_clip_metadata(state: &Value, index: &mut LibraryIndex) -> bool {
         if favorite || title.is_some() {
             let entry = index.entry(file);
             entry.favorite = favorite;
-            entry.title = title.map(str::to_string);
+            entry.title = title.and_then(clean_title);
             changed = true;
         }
     }

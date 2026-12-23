@@ -74,17 +74,17 @@ fn trim_only_uses_simple_path_with_quality_encoder() {
     let seg = &plan.steps[0];
     assert!(has_seq(&seg.args, &["-ss", "2.000", "-t", "6.000", "-i", "C:\\clips\\c1.mp4"]));
     assert!(has_seq(&seg.args, &["-c:v", "h264_amf", "-quality", "balanced", "-rc", "cqp", "-qp_i", "18", "-qp_p", "18", "-pix_fmt", "yuv420p"]));
-    assert!(has_seq(&seg.args, &["-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2", "-t", "6.000"]));
+    assert!(has_seq(&seg.args, &["-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2", "-t", "6.000"]));
     let g = graph_of(seg);
     assert!(g.starts_with("[0:v:0]trim=start=0.000:end=6.000,setpts=PTS-STARTPTS,scale=1280:720:force_original_aspect_ratio=decrease:flags=lanczos,pad=1280:720:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps=30.000,format=yuv420p[vout]"), "{g}");
     assert!(g.contains("[0:a:0]atrim=start=0.000:end=6.000,asetpts=PTS-STARTPTS,volume=1.0000[montage-v2-track-0]"), "{g}");
     assert!(g.contains("amix=inputs=3:duration=longest:dropout_transition=0:normalize=0[montage-v2-mix]"));
-    assert!(g.ends_with("alimiter=limit=0.95[aout]"));
+    assert!(g.ends_with("alimiter=limit=0.95:latency=1[aout]"));
     let concat = &plan.steps[1];
     assert_eq!(concat.kind, StepKind::Concat);
-    assert!(has_seq(&concat.args, &["-map", "0:v:0", "-map", "0:a:0", "-c", "copy", "-metadata", "comment=Created with Switchboard", "-movflags", "+faststart"]));
+    assert!(has_seq(&concat.args, &["-map", "0:v:0", "-map", "0:a:0", "-c:v", "copy", "-af", graph::JOIN_AUDIO, "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2", "-metadata", "comment=Created with Switchboard", "-movflags", "+faststart"]));
     assert_eq!(concat.args.last().unwrap(), "C:\\out\\.switchboard-test.mp4");
-    assert_eq!(plan.files[0].contents, format!("file '{}'", plan.work_dir.join("segment-0000.mp4").display()));
+    assert_eq!(plan.files[0].contents, format!("file '{}'", plan.work_dir.join("segment-0000.mov").display()));
 }
 
 #[test]
@@ -111,7 +111,7 @@ fn constant_speed_retimes_video_and_audio() {
     let g = graph_of(seg);
     assert!(g.contains("setpts=(PTS-STARTPTS)/2,"), "{g}");
     assert!(g.contains("asetpts=PTS-STARTPTS,atempo=2,volume=1.0000"), "{g}");
-    assert!(has_seq(&seg.args, &["-t", "6.000", "-movflags"]));
+    assert!(has_seq(&seg.args, &["-t", "6.000", "-y"]));
     // 4x chains two atempo filters.
     assert_eq!(graph::tempo_simple(4.0), vec!["atempo=2", "atempo=2"]);
     assert_eq!(graph::tempo_simple(0.25), vec!["atempo=0.5", "atempo=0.5"]);
@@ -204,7 +204,7 @@ fn text_blur_and_pixelate_overlays() {
     };
     let g = graph_of(&plan_of(with_edits(clip(12_000), e), SizeTarget::Original).steps[0]).to_string();
     let title = graph::filter_value("GG: 100%, it's 'over'");
-    assert!(g.contains(&format!("[framed]drawtext=fontfile={}:text={title}:expansion=none:fontsize=39.6:fontcolor=white:box=1:boxcolor=black@0.55:boxborderw=6:x=640-text_w/2:y=", graph::filter_value(&graph::font_file()))), "{g}");
+    assert!(g.contains(&format!("[framed]drawtext=fontfile={}:text={title}:expansion=none:fontsize=39.6:fontcolor=white:box=1:boxcolor=black@0.55:boxborderw=4:x=640-text_w/2:y=", graph::filter_value(&graph::font_file()))), "{g}");
     assert!(g.contains(":enable='gte(t,0)*lt(t,3)'[overlay0]"), "{g}");
     assert!(g.contains("[overlay0]split[mask-base1][mask-source1];[mask-source1]crop=640:144:128:72,gblur=sigma=14.4[mask1];[mask-base1][mask1]overlay=x=128:y=72:enable='gte(t,1)*lt(t,4)'[overlay1]"), "{g}");
     assert!(g.contains("[mask-source2]crop=640:144:128:72,scale=53:12:flags=neighbor,scale=640:144:flags=neighbor[mask2]"), "{g}");
@@ -296,7 +296,7 @@ fn montage_of_three_segments() {
     assert!(graph_of(&plan.steps[2]).contains("scale=1280:720:force_original_aspect_ratio=decrease"));
     let list = &plan.files.last().unwrap().contents;
     assert_eq!(list.lines().count(), 3);
-    assert!(list.lines().nth(2).unwrap().ends_with("segment-0002.mp4'"));
+    assert!(list.lines().nth(2).unwrap().ends_with("segment-0002.mov'"));
     assert_eq!(plan.steps[3].kind, StepKind::Concat);
     // Missing sources are named.
     let mut j2 = j.clone();
@@ -343,12 +343,12 @@ fn music_with_fades_loop_and_ducking() {
     let m = graph_of(mix);
     assert_eq!(
         m,
-        "[0:a:0]aresample=48000,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[montage-clips];\
+        "[0:a:0]aresample=48000:async=1:min_hard_comp=0.001:first_pts=0,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[montage-clips];\
 [1:a:0]atrim=start=0.000:end=5.000,asetpts=PTS-STARTPTS,aresample=48000,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,\
 aloop=loop=-1:size=240000,atrim=duration=11.500,afade=t=in:st=0:d=1.000,afade=t=out:st=9.500:d=2.000,volume=0.1800,adelay=500:all=1,\
 apad=whole_dur=12.000,atrim=duration=12.000,volume='(1)*(1-gte(t,4)*lt(t,5))':eval=frame[montage-music];\
-[montage-music][0:a:1]sidechaincompress=threshold=0.02:ratio=8:attack=80:release=500:mix=0.75[ducked-music];\
-[montage-clips][ducked-music]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.95[aout]"
+[0:a:1]aresample=48000:async=1:min_hard_comp=0.001:first_pts=0[montage-voice];[montage-music][montage-voice]sidechaincompress=threshold=0.02:ratio=8:attack=80:release=500:mix=0.75[ducked-music];\
+[montage-clips][ducked-music]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.95:latency=1[aout]"
     );
     // Muted music skips the pass and the voice stream.
     let mut j2 = j.clone();

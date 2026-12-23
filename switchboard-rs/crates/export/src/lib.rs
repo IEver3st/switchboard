@@ -336,6 +336,7 @@ impl<'a> Ctx<'a> {
             && s.audio_track_levels.as_ref().is_none_or(|l| l.iter().all(|&v| v == 100))
             && s.audio_track_trims.as_ref().is_none_or(|t| t.iter().all(Option::is_none))
             && s.edits().is_none_or(|e| e.is_empty())
+            && self.sources[0].path.extension().is_some_and(|x| ["mp4", "m4v", "mov"].iter().any(|k| x.eq_ignore_ascii_case(k)))
             && self.sources[0].video_codec.as_deref().is_none_or(|c| c == "h264");
         unedited.then(|| self.sources[0].path.clone())
     }
@@ -367,7 +368,7 @@ impl<'a> Ctx<'a> {
     }
 
     fn segment_path(&self, i: usize) -> PathBuf {
-        self.work_dir.join(format!("segment-{i:04}.mp4"))
+        self.work_dir.join(format!("segment-{i:04}.mov"))
     }
 
     /// Steps (one, or two for two-pass) rendering segment `i`.
@@ -426,9 +427,7 @@ impl<'a> Ctx<'a> {
             args.extend(["-map".into(), "[voiceout]".into()]);
         }
         args.extend(encoder.args(attempt.video_kbps));
-        args.extend(["-c:a", "aac", "-b:a"].map(String::from));
-        args.push(format!("{}k", self.audio_kbps));
-        args.extend(["-ar", "48000", "-ac", "2", "-t"].map(String::from));
+        args.extend(["-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2", "-t"].map(String::from));
         args.push(duration);
         let expected_s = duration_ms as f64 / 1000.0;
         let out = path_arg(&self.segment_path(i));
@@ -437,13 +436,13 @@ impl<'a> Ctx<'a> {
             let mut p1 = args.clone();
             p1.extend(["-pass", "1", "-passlogfile", &log, "-f", "null", "-y", "NUL"].map(String::from));
             let mut p2 = args;
-            p2.extend(["-pass", "2", "-passlogfile", &log, "-movflags", "+faststart", "-y", &out].map(String::from));
+            p2.extend(["-pass", "2", "-passlogfile", &log, "-y", &out].map(String::from));
             vec![
                 Step { kind: StepKind::Segment { index: i, pass: Some(1) }, args: p1, expected_s },
                 Step { kind: StepKind::Segment { index: i, pass: Some(2) }, args: p2, expected_s },
             ]
         } else {
-            args.extend(["-movflags", "+faststart", "-y", &out].map(String::from));
+            args.extend(["-y", &out].map(String::from));
             vec![Step { kind: StepKind::Segment { index: i, pass: None }, args, expected_s }]
         };
         (steps, files)
@@ -461,7 +460,9 @@ impl<'a> Ctx<'a> {
         args.push(path_arg(&list_path));
         let kind = match &self.music {
             None => {
-                args.extend(["-map", "0:v:0", "-map", "0:a:0", "-c", "copy"].map(String::from));
+                args.extend(["-map", "0:v:0", "-map", "0:a:0", "-c:v", "copy", "-af", graph::JOIN_AUDIO, "-c:a", "aac", "-b:a"].map(String::from));
+                args.push(format!("{}k", self.audio_kbps));
+                args.extend(["-ar", "48000", "-ac", "2"].map(String::from));
                 StepKind::Concat
             }
             Some((path, graph)) => {
@@ -580,6 +581,8 @@ pub struct DiskNeeds {
     pub temporary: u64,
 }
 
+const UNPACKED_AUDIO_BYTES_PER_MS: f64 = 2.0 * 192.0;
+
 /// Estimates disk needs from the source file sizes.
 pub fn disk_needs(job: &ExportJob, copy: bool) -> DiskNeeds {
     let size = |c: &ClipSource| std::fs::metadata(&c.path).map(|m| m.len()).unwrap_or(0);
@@ -597,9 +600,11 @@ pub fn disk_needs(job: &ExportJob, copy: bool) -> DiskNeeds {
         })
         .sum();
     let final_bytes = job.target.bytes().map(|b| b as f64).unwrap_or(proportional);
+    let output_ms: i64 = job.project.segments.iter().map(Segment::duration_ms).sum();
+    let audio_bytes = output_ms.max(0) as f64 * UNPACKED_AUDIO_BYTES_PER_MS;
     DiskNeeds {
         destination: (final_bytes + (96 * MB) as f64).ceil() as u64,
-        temporary: (proportional * 1.35 + (192 * MB) as f64).ceil() as u64,
+        temporary: (proportional * 1.35 + audio_bytes + (192 * MB) as f64).ceil() as u64,
     }
 }
 
@@ -712,7 +717,8 @@ impl ExportHandle {
 /// Runs on a worker thread; reports progress through the callback;
 /// cancellation kills FFmpeg and deletes partial output. Dropping the handle
 /// does not cancel.
-pub fn start(job: ExportJob, encoders: Encoders, ffmpeg: PathBuf, on_progress: Box<dyn Fn(Progress) + Send>) -> ExportHandle {
+pub fn start(mut job: ExportJob, encoders: Encoders, ffmpeg: PathBuf, on_progress: Box<dyn Fn(Progress) + Send>) -> ExportHandle {
+    job.project = job.project.sanitized();
     let cancel = Arc::new(AtomicBool::new(false));
     let flag = cancel.clone();
     let encoder = Arc::new(AtomicU8::new(0));

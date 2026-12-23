@@ -336,10 +336,11 @@ pub fn advanced_video_graph(source_w: u32, source_h: u32, seg: &Segment, target:
                 let Some(content) = item.content.as_deref().filter(|c| !c.is_empty()) else { continue };
                 let size = overlay_text_size(item, w, h);
                 filters.push(format!(
-                    "[{label}]drawtext=fontfile={}:text={}:expansion=none:fontsize={}:fontcolor=white:box=1:boxcolor=black@0.55:boxborderw=6:x={}-text_w/2:y={}:enable='{enabled}'[{out}]",
+                    "[{label}]drawtext=fontfile={}:text={}:expansion=none:fontsize={}:fontcolor=white:box=1:boxcolor=black@0.55:boxborderw={}:x={}-text_w/2:y={}:enable='{enabled}'[{out}]",
                     filter_value(&font_file()),
                     filter_value(content),
                     num(size),
+                    num((h * 6.0 / 1080.0).round().max(1.0)),
                     num((item.x + item.width / 2.0) * w),
                     num(oy),
                 ));
@@ -414,8 +415,15 @@ pub fn audio_timing_slices(start: i64, end: i64, edits: Option<&VideoEdits>) -> 
     out
 }
 
+pub const JOIN_AUDIO: &str = "aresample=48000:async=1:min_hard_comp=0.001:first_pts=0";
+
+fn playable(speed: f64) -> f64 {
+    if speed.is_finite() { speed.clamp(0.1, 10.0) } else { 1.0 }
+}
+
 /// atempo chain for the advanced path (tolerant of float noise).
-fn tempo_advanced(mut speed: f64) -> Vec<String> {
+fn tempo_advanced(speed: f64) -> Vec<String> {
+    let mut speed = playable(speed);
     let mut f = Vec::new();
     while speed < 0.5 - 0.000_001 {
         f.push("atempo=0.5".into());
@@ -432,7 +440,8 @@ fn tempo_advanced(mut speed: f64) -> Vec<String> {
 }
 
 /// atempo chain for the simple path.
-pub fn tempo_simple(mut speed: f64) -> Vec<String> {
+pub fn tempo_simple(speed: f64) -> Vec<String> {
+    let mut speed = playable(speed);
     let mut f = Vec::new();
     while speed < 0.5 {
         f.push("atempo=0.5".into());
@@ -610,7 +619,7 @@ pub fn simple_audio_filter(seg: &Segment, streams: usize) -> Option<String> {
         format!("{inputs}anull[montage-v2-mix]")
     });
     filters.push(format!(
-        "[montage-v2-mix]apad=whole_dur={duration},atrim=duration={duration},aresample=48000,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,alimiter=limit=0.95[aout]"
+        "[montage-v2-mix]apad=whole_dur={duration},atrim=duration={duration},aresample=48000,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,alimiter=limit=0.95:latency=1[aout]"
     ));
     Some(filters.join(";"))
 }
@@ -657,19 +666,19 @@ pub fn music_mix_graph(music: &Music, project_ms: i64) -> Option<String> {
     chain.push(format!("volume='{}':eval=frame", automation_expression(points, mutes, "t")));
     let ducking = music.ducking.filter(|d| d.enabled);
     let mut filters = vec![
-        "[0:a:0]aresample=48000,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[montage-clips]".to_string(),
+        format!("[0:a:0]{JOIN_AUDIO},aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[montage-clips]"),
         format!("[1:a:0]{}[montage-music]", chain.join(",")),
     ];
     if let Some(d) = ducking {
         filters.push(format!(
-            "[montage-music][0:a:1]sidechaincompress=threshold=0.02:ratio=8:attack={}:release={}:mix={}[ducked-music]",
+            "[0:a:1]{JOIN_AUDIO}[montage-voice];[montage-music][montage-voice]sidechaincompress=threshold=0.02:ratio=8:attack={}:release={}:mix={}[ducked-music]",
             d.attack_ms,
             d.release_ms,
             raw(d.amount)
         ));
     }
     filters.push(format!(
-        "[montage-clips][{}]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.95[aout]",
+        "[montage-clips][{}]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.95:latency=1[aout]",
         if ducking.is_some() { "ducked-music" } else { "montage-music" }
     ));
     Some(filters.join(";"))

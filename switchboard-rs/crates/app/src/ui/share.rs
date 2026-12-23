@@ -54,6 +54,8 @@ pub(super) struct Share {
     target: Option<SizeTarget>,
     ready: Vec<(SizeTarget, PathBuf, u64)>,
     copied: bool,
+    copy_failed: bool,
+    offline: bool,
     pending: Option<(PathBuf, SizeTarget)>,
     ffmpeg: FfmpegState,
     retried: bool,
@@ -105,6 +107,8 @@ impl Share {
             target: None,
             ready: Vec::new(),
             copied: false,
+            copy_failed: false,
+            offline: false,
             pending: None,
             ffmpeg: FfmpegState::Checking,
             retried: false,
@@ -122,6 +126,7 @@ impl Share {
 
     fn ffmpeg_failure(&self) -> String {
         match &self.ffmpeg {
+            _ if self.offline => "Switchboard isn't running in the background, so it can't download it.".into(),
             FfmpegState::Failed { message } => format!("The download didn't finish ({message})."),
             _ => "FFmpeg isn't on this PC yet.".into(),
         }
@@ -208,6 +213,7 @@ impl App {
         share.cancel = Arc::new(AtomicBool::new(false));
         share.target = Some(target);
         share.copied = false;
+        share.copy_failed = false;
         let Some((ffmpeg, ffprobe)) = switchboard_export::locate_ffmpeg() else {
             share.pending = Some((output, target));
             share.phase = Phase::Installing;
@@ -226,13 +232,16 @@ impl App {
                 }
             }
         }
-        let music = share.project.music.as_ref().map(|m| {
+        let audible = share.project.music.as_ref().filter(|m| !m.muted);
+        let music = audible.and_then(|m| {
             let dir = crate::settings::data_dir().join("projects").join("audio");
-            std::fs::read_dir(&dir)
-                .ok()
-                .and_then(|mut it| it.find_map(|e| e.ok().map(|e| e.path()).filter(|p| p.file_stem().is_some_and(|s| s == m.asset.id.as_str()))))
-                .unwrap_or_default()
+            let mut files = std::fs::read_dir(&dir).ok()?;
+            files.find_map(|e| e.ok().map(|e| e.path()).filter(|p| p.is_file() && p.file_stem().is_some_and(|s| s == m.asset.id.as_str())))
         });
+        if let (Some(m), None) = (audible, &music) {
+            share.phase = Phase::Failed(format!("The music file for \u{201c}{}\u{201d} is missing. Replace or remove it in the Music tab.", m.asset.name));
+            return;
+        }
         share.phase = Phase::Running;
         share.fraction = 0.0;
         share.stage = "Preparing";
@@ -257,7 +266,7 @@ impl App {
                 }
             }
             let long = project.is_clip_edit() && project.duration_ms > LONG_CLIP_MS;
-            let job = ExportJob { project, sources, music_path: music.filter(|p| p.is_file()), target, fit_within: None, output };
+            let job = ExportJob { project, sources, music_path: music, target, fit_within: None, output };
             let encodes = switchboard_export::needs_encoder(&job);
             if long && !encodes && let Some(path) = files.into_values().next() {
                 let bytes = std::fs::metadata(&path).map_or(0, |m| m.len());
@@ -302,7 +311,9 @@ impl App {
             _ => None,
         });
         let mut drag: Option<PathBuf> = None;
+        let offline = self.review_state.is_none() && self.conn() == super::Conn::Offline;
         let Some(share) = self.share.as_mut() else { return };
+        share.offline = offline;
         share.ffmpeg = self.state.as_ref().map(|s| s.ffmpeg.clone()).unwrap_or_default();
         if share.pending.is_some() {
             let ready = share.ffmpeg == FfmpegState::Ready;
@@ -313,7 +324,7 @@ impl App {
                 self.start_export(path, target);
                 return;
             }
-            let failed = ready || matches!(share.ffmpeg, FfmpegState::Failed { .. });
+            let failed = ready || offline || matches!(share.ffmpeg, FfmpegState::Failed { .. });
             if failed && !share.retried {
                 share.retried = true;
                 share.retry = true;
@@ -495,9 +506,10 @@ impl App {
                         ui.add_space(14.0);
                         let path = path.clone();
                         ui.horizontal(|ui| {
-                            let copy_label = if share.copied { "Copied" } else { "Copy file" };
+                            let copy_label = if share.copied { "Copied" } else if share.copy_failed { "Couldn't copy. Try again" } else { "Copy file" };
                             if button(ui, Kind::Primary, Some(icon::COPY), copy_label, true).on_hover_text("Paste into Discord or a folder").clicked() {
                                 share.copied = shell::copy_file(&path).is_ok();
+                                share.copy_failed = !share.copied;
                             }
                             if button(ui, Kind::Secondary, Some(icon::FOLDER), "Show in folder", true).clicked() {
                                 shell::reveal(&path);
@@ -711,7 +723,8 @@ fn clip_share_body(
             (_, Some((path, bytes))) => {
                 ui.label(RichText::new(icon::CHECK).font(font_icon(13.0)).color(SUCCESS));
                 ui.label(RichText::new(format!("Ready \u{b7} {}", bytes_label(*bytes))).font(font_strong(12.5)).color(TEXT));
-                ui.label(RichText::new("Drag it into Discord or any chat").font(font(12.5)).color(TEXT_DESCRIPTION));
+                let hint = if share.copy_failed { "Couldn't copy it. Try again, or drag it instead" } else { "Drag it into Discord or any chat" };
+                ui.label(RichText::new(hint).font(font(12.5)).color(TEXT_DESCRIPTION));
                 let path = path.clone();
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if icon_button(ui, icon::FOLDER, "Show in folder", false).clicked() {
@@ -721,6 +734,7 @@ fn clip_share_body(
                         if share.copied { (icon::CHECK, "Copied") } else { (icon::COPY, "Copy file, then paste into Discord or a folder") };
                     if icon_button(ui, glyph, label, share.copied).clicked() {
                         share.copied = shell::copy_file(&path).is_ok();
+                        share.copy_failed = !share.copied;
                     }
                 });
             }
@@ -728,7 +742,7 @@ fn clip_share_body(
                 if button(ui, Kind::Primary, None, "Try again", true).clicked() {
                     share.retry = true;
                 }
-                ui.label(RichText::new("Check your connection. Your clip starts compressing once FFmpeg is ready.").font(font(12.5)).color(TEXT_DESCRIPTION));
+                ui.label(RichText::new("Your clip starts compressing once FFmpeg is ready.").font(font(12.5)).color(TEXT_DESCRIPTION));
             }
             (Phase::Installing, _) => {
                 ui.label(RichText::new("Switchboard fetches FFmpeg once. Your clip starts compressing as soon as it's ready.").font(font(12.5)).color(TEXT_DESCRIPTION));

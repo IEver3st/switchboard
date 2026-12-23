@@ -122,7 +122,7 @@ impl App {
             p.kept = Some(!kept);
             let _ = self.store.save(p, now_ms());
         }
-        // One click discards; the notice offers Undo instead of a confirmation.
+        // One click discards a draft and the notice offers Undo. A kept project asks first.
         let more_rect = Rect::from_center_size(pos2(rect.right() - 20.0, rect.bottom() - 20.0), Vec2::splat(28.0));
         let more = ui.interact(more_rect, response.id.with("discard"), Sense::click());
         let what = if kept { "project" } else { "draft" };
@@ -133,7 +133,9 @@ impl App {
         let x_color = if more.hovered() { DANGER } else { TEXT_DESCRIPTION };
         ui.painter().text(more_rect.center(), Align2::CENTER_CENTER, icon::CLOSE, font_icon(11.0), x_color);
         let more = more.on_hover_text(format!("Discard {what}"));
-        if more.clicked() {
+        if more.clicked() && kept {
+            self.confirm_discard = Some(d.clone());
+        } else if more.clicked() {
             let _ = self.store.delete(&d.id);
             self.notice = Some(super::Notice {
                 ok: true,

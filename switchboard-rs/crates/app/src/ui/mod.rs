@@ -164,6 +164,8 @@ pub(crate) struct App {
     /// Restarting an older background service: waiting for it to exit,
     /// then start this build's service at this time.
     restarting: bool,
+    typing: bool,
+    confirm_discard: Option<Project>,
     restart_at: Option<Instant>,
     chrome: chrome::Chrome,
     /// False for headless review renders, which have no window.
@@ -233,6 +235,8 @@ impl App {
             review_state: None,
             auto_reviewed_ms: load_auto_reviewed(),
             restarting: false,
+            typing: false,
+            confirm_discard: None,
             restart_at: None,
             chrome: chrome::Chrome::default(),
             windowed: true,
@@ -271,6 +275,7 @@ impl App {
         self.rename_dialog(&ctx);
         self.share_dialog(&ctx);
         self.condense_dialog(&ctx);
+        self.discard_kept_dialog(&ctx);
         if let Some(ed) = &mut self.editor {
             ed.playback.end_pass();
         }
@@ -328,6 +333,9 @@ impl App {
         }
         if matches!(self.link.conn(), Conn::Offline) {
             self.condense_interrupted();
+            if self.restarting && self.restart_at.is_none() {
+                self.restart_at = Some(Instant::now() + Duration::from_millis(900));
+            }
         }
         self.state = self.review_state.clone().or_else(|| self.link.state());
         if let Some(state) = &self.state {
@@ -389,10 +397,11 @@ impl App {
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        if self.recording_hotkey.is_some() || self.confirm_delete.is_some() || self.rename.is_some() || self.share.is_some() || self.condense.is_some() {
+        let typed = std::mem::replace(&mut self.typing, ctx.text_edit_focused());
+        if self.page == Page::Editor || self.recording_hotkey.is_some() || self.dialog_open() || egui::Popup::is_any_open(ctx) {
             return;
         }
-        let typing = ctx.egui_wants_keyboard_input();
+        let typing = typed || ctx.egui_wants_keyboard_input();
         let (find, all, delete, escape, settings) = ctx.input_mut(|i| {
             (
                 i.consume_key(Modifiers::CTRL, Key::F),
@@ -402,9 +411,6 @@ impl App {
                 i.consume_key(Modifiers::CTRL, Key::Comma),
             )
         });
-        if self.page == Page::Editor {
-            return;
-        }
         if settings {
             self.open_settings();
         }
@@ -417,7 +423,7 @@ impl App {
         if find {
             self.focus_search = true;
         }
-        if all {
+        if all && !self.lib.visible_paths().is_empty() {
             self.lib.selecting = true;
             self.lib.select_all_visible();
         }
@@ -436,6 +442,15 @@ impl App {
                 self.montage_intent = false;
             }
         }
+    }
+
+    pub(in crate::ui) fn dialog_open(&self) -> bool {
+        self.confirm_delete.is_some()
+            || self.confirm_discard.is_some()
+            || self.rename.is_some()
+            || self.share.is_some()
+            || self.condense.is_some()
+            || self.vertical.is_some()
     }
 
     /// Shown when the background service is an older build than this window,
@@ -463,7 +478,9 @@ impl App {
                         let label = if self.restarting { "Restarting\u{2026}" } else { "Restart" };
                         if button(ui, Kind::Secondary, None, label, !self.restarting).clicked() {
                             self.restarting = true;
-                            self.link.send(Request::Quit);
+                            if !self.link.send(Request::Quit) {
+                                self.restart_at = Some(Instant::now());
+                            }
                         }
                     });
                 });
@@ -633,7 +650,8 @@ impl App {
                                 .on_hover_text(&text);
                             ui.add_space(6.0);
                             if let Some(p) = &path {
-                                if self.lib.clips.iter().any(|c| &c.path == p) && button(ui, Kind::Ghost, None, "Edit", true).clicked() {
+                                let busy = self.editor.as_ref().is_some_and(editor::Editor::working);
+                                if !busy && self.lib.clips.iter().any(|c| &c.path == p) && button(ui, Kind::Ghost, None, "Edit", true).clicked() {
                                     edit = Some(p.clone());
                                     close = true;
                                 }
@@ -705,7 +723,11 @@ impl App {
                 ui.add_space(14.0);
                 ui.horizontal(|ui| {
                     let confirm = button(ui, Kind::Danger, Some(icon::DELETE), "Move to Recycle Bin", true);
-                    if confirm.clicked() {
+                    let busy = paths.iter().filter_map(|p| p.file_name()).any(|f| self.vertical_busy(&f.to_string_lossy()).is_some());
+                    if confirm.clicked() && busy {
+                        self.tell(false, "Vertical clips are still being made from this session. Delete it when they're done.".into());
+                        close = true;
+                    } else if confirm.clicked() {
                         let mut moved = Vec::new();
                         let mut failed = Vec::new();
                         for p in &paths {

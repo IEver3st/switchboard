@@ -287,12 +287,14 @@ fn unspaced(c: char) -> bool {
     matches!(c as u32, 0x0E00..=0x0EFF | 0x2E80..=0x9FFF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF)
 }
 
+const LONGEST_ASIDE: usize = 24;
+
 fn words(json: &Path, from_ms: i64, to_ms: i64) -> Result<Vec<CaptionWord>> {
     let Ok(bytes) = std::fs::read(json) else { return Ok(Vec::new()) };
     let output: Output = serde_json::from_str(&String::from_utf8_lossy(&bytes)).context("couldn't read the recognized words")?;
     let mut words: Vec<CaptionWord> = Vec::new();
     let mut aside: Option<char> = None;
-    for token in output.transcription {
+    for (i, token) in output.transcription.iter().enumerate() {
         let text = token.text.trim();
         if let Some(close) = aside {
             if text.contains(close) {
@@ -307,16 +309,17 @@ fn words(json: &Path, from_ms: i64, to_ms: i64) -> Result<Vec<CaptionWord>> {
             _ => None,
         });
         if let Some(close) = opened {
-            if !text.chars().skip(1).any(|c| c == close) {
-                aside = Some(close);
+            let closed = text.chars().skip(1).any(|c| c == close);
+            if closed || output.transcription.iter().skip(i + 1).take(LONGEST_ASIDE).any(|t| t.text.contains(close)) {
+                aside = (!closed).then_some(close);
+                continue;
             }
-            continue;
         }
-        let text: String = text.chars().filter(|c| !matches!(c, '\u{266a}' | '\u{266b}' | '\u{fffd}')).collect();
+        let text: String = text.chars().filter(|c| !matches!(c, '\u{266a}' | '\u{266b}' | '\u{fffd}' | '[' | '(' | '*')).collect();
         if text.is_empty() {
             continue;
         }
-        let start_ms = (from_ms + token.offsets.from).min(to_ms - 1);
+        let start_ms = (from_ms + token.offsets.from).min(to_ms - 1).max(from_ms);
         let end_ms = (from_ms + token.offsets.to).clamp(start_ms + 1, to_ms.max(start_ms + 1));
         let glued = !token.text.starts_with(' ') && !text.chars().next().is_some_and(unspaced);
         let punctuation = text.chars().all(|c| !c.is_alphanumeric());

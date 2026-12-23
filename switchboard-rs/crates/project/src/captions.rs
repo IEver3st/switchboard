@@ -172,11 +172,17 @@ impl Captions {
             && self.lines.iter().any(|o| o.speaker != line.speaker && o.start_ms() < line.end_ms() && o.end_ms() > line.start_ms())
     }
 
+    pub fn em(&self, width: f64, height: f64) -> f64 {
+        height.min(width * 1.25) * self.size.fraction()
+    }
+
     pub fn layout(&self, line: &CaptionLine, width: f64, height: f64) -> CaptionLayout {
-        let em = height.min(width * 1.25) * self.size.fraction();
+        let max_width = width * 0.86;
+        let longest = line.words.iter().map(|w| text_ems(&self.cased(&w.text))).fold(1.0, f64::max);
+        let em = self.em(width, height).min(max_width / longest);
         let row = em * if self.style == CaptionStyle::Box { 1.45 } else { 1.25 };
         let center_y = self.y * height - if self.raised(line) { row * 2.3 } else { 0.0 };
-        CaptionLayout { em, max_width: width * 0.86, row, center_x: width / 2.0, center_y: center_y.max(row) }
+        CaptionLayout { em, max_width, row, center_x: width / 2.0, center_y: center_y.max(row) }
     }
 
     pub fn cased(&self, text: &str) -> String {

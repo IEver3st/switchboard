@@ -800,7 +800,9 @@ pub fn clock_time(t: LocalTime) -> String {
 
 pub fn bytes_label(b: u64) -> String {
     let b = b as f64;
-    if b >= 1e10 {
+    if b >= 1e12 {
+        format!("{:.1} TB", b / 1e12)
+    } else if b >= 1e10 {
         format!("{:.0} GB", b / 1e9)
     } else if b >= 1e9 {
         format!("{:.1} GB", b / 1e9)

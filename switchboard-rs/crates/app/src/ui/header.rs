@@ -23,6 +23,8 @@ enum Recorder {
     Failed,
 }
 
+const TIGHT_ROW_W: f32 = 1200.0;
+const ACTIONS_W: f32 = super::chrome::BUTTONS_W - GUTTER + 8.0 + 64.0 + 112.0 + 108.0 + 40.0;
 const LENGTHS: [(u32, &str); 7] =
     [(15, "15 sec"), (30, "30 sec"), (60, "1 min"), (120, "2 min"), (180, "3 min"), (300, "5 min"), (600, "10 min")];
 
@@ -102,7 +104,8 @@ impl App {
             }
             ui.add_space(14.0);
             let rec = self.recorder();
-            self.recorder_button(ui, rec);
+            let tight = ui.available_width() < TIGHT_ROW_W;
+            self.recorder_button(ui, rec, if tight { 126.0 } else { 240.0 });
             if let Some(state) = self.state.clone() {
                 // Replay length, inline.
                 let mut s = state.settings.clone();
@@ -117,7 +120,7 @@ impl App {
                     }
                 });
                 if !state.displays.is_empty() {
-                    let label = super::sources::label(&s, &state);
+                    let label = super::sources::short_to(&super::sources::label(&s, &state), if tight { 14 } else { 32 });
                     let apps = &mut self.apps;
                     combo("display-source", format!("{}  {label}", icon::DISPLAY), 110.0)
                         .show_ui(ui, |ui| super::sources::menu(ui, &mut s, &state, apps));
@@ -126,10 +129,13 @@ impl App {
                     self.apply(s);
                 }
                 ui.add_space(8.0);
-                let caps = keycaps(ui, &state.settings.hotkey, false);
-                if let Some(err) = &state.hotkey_error {
-                    ui.painter().circle_filled(caps.rect.right_top() + vec2(2.0, -1.0), 4.0, WARNING);
-                    caps.on_hover_text(format!("Shortcut unavailable: {err}"));
+                let caps_w: f32 = state.settings.hotkey.split('+').map(|k| 24.0 + 7.0 * k.chars().count() as f32).sum();
+                if ui.available_width() > ACTIONS_W + caps_w {
+                    let caps = keycaps(ui, &state.settings.hotkey, false);
+                    if let Some(err) = &state.hotkey_error {
+                        ui.painter().circle_filled(caps.rect.right_top() + vec2(2.0, -1.0), 4.0, WARNING);
+                        caps.on_hover_text(format!("Shortcut unavailable: {err}"));
+                    }
                 }
                 if ui.available_width() > 560.0 {
                     ui.label(RichText::new("saves the replay").font(font(12.5)).color(TEXT_DESCRIPTION));
@@ -216,7 +222,7 @@ impl App {
                 lines.push(format!("{} so far \u{b7} {moments}", bytes_label(s.bytes)));
                 if s.seconds > 20.0 && s.bytes > 0 {
                     let left = s.free_bytes.saturating_sub(2 << 30) as f64 / (s.bytes as f64 / s.seconds);
-                    lines.push(format!("Room for about {} more", hours(left)));
+                    lines.push(if left < 60.0 { "The drive is almost full".into() } else { format!("Room for about {} more", hours(left)) });
                 }
                 lines.join("\n")
             }
@@ -227,7 +233,7 @@ impl App {
     }
 
     /// "● Ready" with live track levels; opens the replay panel.
-    fn recorder_button(&mut self, ui: &mut Ui, rec: Recorder) {
+    fn recorder_button(&mut self, ui: &mut Ui, rec: Recorder, label_w: f32) {
         let state = self.state.clone();
         let frozen = rec == Recorder::Running
             && state.as_ref().and_then(|s| s.status.as_ref()).is_some_and(|st| st.capture_blind);
@@ -261,7 +267,7 @@ impl App {
             _ => Vec::new(),
         };
         let label_color = if rec == Recorder::Running && !frozen && !waiting { SUCCESS } else { TEXT };
-        let galley = ui.painter().layout_no_wrap(label.to_string(), font_strong(13.0), label_color);
+        let galley = super::grid::elided(ui, label, font_strong(13.0), label_color, label_w);
         let meters_w = if tracks.is_empty() { 0.0 } else { tracks.len() as f32 * 5.0 + 8.0 };
         let size = vec2(12.0 + 14.0 + galley.size().x + meters_w + 12.0, 32.0);
         let (rect, response) = ui.allocate_exact_size(size, Sense::click());
@@ -296,9 +302,12 @@ impl App {
             }
             x += 5.0;
         }
-        let mut tip = frozen.then(|| {
-            "Windows isn't sending new frames for this display, so saved clips repeat the last picture. Audio is still recording and Switchboard keeps reconnecting.".to_string()
-        });
+        let mut tip = galley.elided.then(|| label.to_string());
+        if frozen {
+            tip = Some(
+            "Windows isn't sending new frames for this display, so saved clips repeat the last picture. Audio is still recording and Switchboard keeps reconnecting.".to_string(),
+            );
+        }
         if !frozen
             && let (Recorder::Running, Some(s)) = (rec, &state)
             && let Some(st) = &s.status
@@ -416,10 +425,10 @@ impl App {
                 if !kinds.is_empty() {
                     ui.add_space(6.0);
                     ui.label(RichText::new("Event").font(font(11.5)).color(TEXT_MUTED));
-                    combo("filter-event", f.event.clone().unwrap_or_else(|| "Any event".into()), field_w).show_ui(ui, |ui| {
+                    combo("filter-event", f.event.as_deref().map_or_else(|| "Any event".into(), super::grid::event_words), field_w).show_ui(ui, |ui| {
                         ui.selectable_value(&mut f.event, None, "Any event");
                         for k in &kinds {
-                            ui.selectable_value(&mut f.event, Some(k.clone()), k.replace('-', " "));
+                            ui.selectable_value(&mut f.event, Some(k.clone()), super::grid::event_words(k));
                         }
                     });
                 }
@@ -541,7 +550,7 @@ impl App {
                         (Recorder::Failed, Some(s)) => match &s.replay {
                             ReplayState::Failed { message, restarting: true, .. } => format!("{message}\u{2026}"),
                             ReplayState::Failed { message, needs_restart: true, .. } => message.clone(),
-                            ReplayState::Failed { message, .. } => format!("{message}. Trying again automatically."),
+                            ReplayState::Failed { message, .. } => format!("{}. Trying again automatically.", message.trim_end_matches('.')),
                             _ => String::new(),
                         },
                         (Recorder::Offline, _) => "Switchboard isn't running in the background, so clips can't be saved.".into(),
@@ -633,7 +642,9 @@ fn tint(color: Color32, amount: f32) -> Color32 {
 fn popover_meter(ui: &mut Ui, name: &str, color: Color32, level: f32, right: &str) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
     let p = ui.painter();
-    p.text(pos2(rect.left(), rect.center().y), Align2::LEFT_CENTER, name, font(12.5), TEXT_SECONDARY);
+    let shown = super::grid::elided(ui, name, font(12.5), TEXT_SECONDARY, 88.0);
+    p.galley(pos2(rect.left(), rect.center().y - shown.size().y / 2.0), shown.clone(), TEXT_SECONDARY);
+    let response = if shown.elided { response.on_hover_text(name) } else { response };
     let bar = Rect::from_min_size(pos2(rect.left() + 96.0, rect.center().y - 2.5), vec2(rect.width() - 96.0 - 84.0, 5.0));
     level_bar(ui, bar, level, color);
     if !right.is_empty() {

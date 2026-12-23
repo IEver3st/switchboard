@@ -60,6 +60,15 @@ impl Editor {
         self.caption_panel.task.is_some() || self.moments.searching()
     }
 
+    pub(super) fn captioning(&self) -> bool {
+        self.caption_panel.task.is_some()
+    }
+
+    pub(super) fn stop_work(&mut self) {
+        self.caption_panel.task = None;
+        self.moments.stop_search();
+    }
+
     fn captions(&self) -> Option<&Captions> {
         self.project().segments.iter().filter_map(|s| s.edits()?.captions.as_ref()).find(|c| !c.lines.is_empty())
     }
@@ -237,6 +246,9 @@ impl App {
             }
         });
         ui.add_space(6.0);
+        if chosen.is_empty() {
+            note(ui, "Turn on at least one voice to caption.");
+        }
         match crate::packs::caption_download_mb() {
             Some(mb) => note(ui, &format!("Speech is recognized on this PC. The first time downloads {mb} MB.")),
             None => note(ui, "Speech is recognized on this PC."),

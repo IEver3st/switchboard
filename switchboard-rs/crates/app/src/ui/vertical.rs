@@ -167,7 +167,12 @@ impl App {
                             segmented(ui, &mut v.look.captions, &styles, "Captions");
                         });
                         let note = if !ffmpeg {
-                            Some("FFmpeg is still being downloaded. This works as soon as it's ready.".to_string())
+                            let downloading = self.state.as_ref().is_some_and(|s| !matches!(s.ffmpeg, crate::protocol::FfmpegState::Failed { .. }));
+                            Some(if downloading {
+                                "FFmpeg is still being downloaded. This works as soon as it's ready.".to_string()
+                            } else {
+                                "FFmpeg isn't on this PC yet. Share any clip to download it, then come back.".to_string()
+                            })
                         } else {
                             v.look.captions.and(crate::packs::caption_download_mb()).map(|mb| format!("The first captions download {mb} MB."))
                         };
@@ -409,7 +414,7 @@ fn make(order: Order, finished: &Mutex<Vec<Finished>>, job: &Job) -> Result<()> 
         project.segments = vec![Segment { trim_start_ms: from, trim_end_ms: to, video_edits: Some(edits), ..order.source.clone() }];
         project.refresh();
         let output = unused_name(&order.dir, &order.source.clip_id);
-        let target = SizeTarget::Megabytes((to - from).max(1000) as u64 * MEGABYTES_PER_SECOND / 1000);
+        let target = SizeTarget::Megabytes(project.duration_ms.max(1000) as u64 * MEGABYTES_PER_SECOND / 1000);
         let export = ExportJob { project, sources: vec![source.clone()], music_path: None, target, fit_within: Some(PHONE_SIZE), output };
         let (tx, rx) = mpsc::channel();
         let handle = switchboard_export::start(export, encoders.clone(), ffmpeg.clone(), Box::new(move |p| drop(tx.send(p))));

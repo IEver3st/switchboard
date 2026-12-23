@@ -8,7 +8,9 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::settings::data_dir;
+use switchboard_project::files;
+
+use crate::settings::{data_dir, keep_damaged};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -57,15 +59,26 @@ pub fn index_path() -> PathBuf {
 
 impl LibraryIndex {
     pub fn load() -> LibraryIndex {
-        std::fs::read(index_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+        let Ok(Some(bytes)) = files::read(&index_path()) else { return LibraryIndex::default() };
+        serde_json::from_slice(&bytes).unwrap_or_else(|_| LibraryIndex::readable_part(&bytes))
+    }
+
+    fn readable_part(bytes: &[u8]) -> LibraryIndex {
+        let Ok(mut raw) = serde_json::from_slice::<serde_json::Value>(bytes) else { return LibraryIndex::default() };
+        let Some(clips) = raw.get_mut("clips").and_then(|c| c.as_object_mut()).map(std::mem::take) else { return LibraryIndex::default() };
+        LibraryIndex { clips: clips.into_iter().filter_map(|(file, meta)| Some((file, serde_json::from_value(meta).ok()?))).collect() }
+    }
+
+    pub fn repair() {
+        let path = index_path();
+        if files::read(&path).is_ok_and(|b| b.is_some_and(|b| serde_json::from_slice::<LibraryIndex>(&b).is_err())) {
+            keep_damaged(&path);
+            let _ = LibraryIndex::load().save();
+        }
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        let path = index_path();
-        std::fs::create_dir_all(path.parent().unwrap())?;
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec(self).map_err(std::io::Error::other)?)?;
-        std::fs::rename(tmp, path)
+        files::write(&index_path(), &serde_json::to_vec(self).map_err(std::io::Error::other)?)
     }
 
     pub fn get(&self, file: &str) -> Option<&ClipMeta> {

@@ -58,7 +58,7 @@ impl Track {
         // Movie timescale; includes a leading gap, excludes trimmed media.
         let media = self.media_duration() as i64 + self.start_offset.min(0);
         let total = media.max(0) + self.start_offset.max(0);
-        (total as u64) * MOVIE_TIMESCALE as u64 / self.timescale as u64
+        (total as u64) * MOVIE_TIMESCALE as u64 / self.timescale.max(1) as u64
     }
 }
 
@@ -74,11 +74,12 @@ struct Chunk {
 pub fn write(path: &Path, tracks: &[Track], mut fetch: impl FnMut(usize, usize, &mut Vec<u8>) -> Result<()>) -> Result<()> {
     let chunks = plan_chunks(tracks);
     let mdat_payload: u64 = chunks.iter().map(|c| c.bytes).sum();
-    let large = mdat_payload + 16 > u32::MAX as u64;
     let ftyp = ftyp(tracks);
     // Chunk offsets depend on the moov size; the moov size does not depend
     // on offset values (fixed-width stco/co64), so build twice.
-    let probe = moov(tracks, &chunk_offsets(tracks.len(), &chunks, 0), large);
+    let plain = moov(tracks, &chunk_offsets(tracks.len(), &chunks, 0), false);
+    let large = (ftyp.len() + plain.len()) as u64 + 16 + mdat_payload > u32::MAX as u64;
+    let probe = if large { moov(tracks, &chunk_offsets(tracks.len(), &chunks, 0), true) } else { plain };
     let mdat_header = if large { 16 } else { 8 };
     let data_start = (ftyp.len() + probe.len()) as u64 + mdat_header;
     let moov = moov(tracks, &chunk_offsets(tracks.len(), &chunks, data_start), large);
@@ -119,7 +120,7 @@ fn plan_chunks(tracks: &[Track]) -> Vec<Chunk> {
         let mut bytes = 0u64;
         for (i, s) in t.samples.iter().enumerate() {
             if i > first && time - start_time >= span {
-                let at = start_time * 1_000_000 / t.timescale as u64;
+                let at = start_time * 1_000_000 / t.timescale.max(1) as u64;
                 chunks.push((at, Chunk { track: ti, first, count: i - first, bytes }));
                 first = i;
                 start_time = time;
@@ -129,7 +130,7 @@ fn plan_chunks(tracks: &[Track]) -> Vec<Chunk> {
             time += s.duration as u64;
         }
         if first < t.samples.len() {
-            let at = start_time * 1_000_000 / t.timescale as u64;
+            let at = start_time * 1_000_000 / t.timescale.max(1) as u64;
             chunks.push((at, Chunk { track: ti, first, count: t.samples.len() - first, bytes }));
         }
     }
@@ -582,7 +583,7 @@ pub(crate) fn be32(b: &[u8], at: usize) -> Option<u32> {
 
 fn parse_moov(moov: &[u8]) -> Option<ProbeInfo> {
     let mvhd = child(moov, b"mvhd")?;
-    let seconds = if mvhd[0] == 1 {
+    let seconds = if *mvhd.first()? == 1 {
         let ts = be32(mvhd, 20)?;
         let d = u64::from_be_bytes(mvhd.get(24..32)?.try_into().ok()?);
         d as f64 / ts.max(1) as f64
@@ -601,11 +602,11 @@ fn parse_moov(moov: &[u8]) -> Option<ProbeInfo> {
             Some(b"vide") if info.width == 0 => {
                 if let Some(tkhd) = child(trak, b"tkhd") {
                     // Width and height are the last two 16.16 fields.
-                    let n = tkhd.len();
-                    info.width = be32(tkhd, n - 8).unwrap_or(0) >> 16;
-                    info.height = be32(tkhd, n - 4).unwrap_or(0) >> 16;
+                    let field = |from_end: usize| tkhd.len().checked_sub(from_end).and_then(|at| be32(tkhd, at)).unwrap_or(0) >> 16;
+                    info.width = field(8);
+                    info.height = field(4);
                 }
-                let timescale = child(mdia, b"mdhd").and_then(|m| if m[0] == 1 { be32(m, 20) } else { be32(m, 12) });
+                let timescale = child(mdia, b"mdhd").and_then(|m| if *m.first()? == 1 { be32(m, 20) } else { be32(m, 12) });
                 let stts = child(mdia, b"minf").and_then(|m| child(m, b"stbl")).and_then(|s| child(s, b"stts"));
                 if let (Some(ts), Some(stts)) = (timescale, stts) {
                     let entries = be32(stts, 4).unwrap_or(0) as usize;

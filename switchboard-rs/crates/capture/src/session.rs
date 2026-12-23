@@ -16,6 +16,9 @@ use crate::mp4::{self, Sample};
 use crate::ring::Packet;
 
 const CUT_WRITING: &str = "cut-writing";
+const CLIP_WRITING: &str = "clip-writing";
+const UNREADABLE_SUFFIX: &str = "session-unreadable";
+const LEFT_BY_AN_EARLIER_RUN: Duration = Duration::from_secs(60);
 const COPY_INTERVAL: Duration = Duration::from_millis(500);
 const AUDIO_SETTLE: Duration = Duration::from_millis(250);
 const DISK_CHECK: Duration = Duration::from_secs(5);
@@ -568,6 +571,7 @@ fn read_index(raw: &[u8], data_len: u64) -> Result<Index> {
     let len = take(4).map(u32_of).ok_or_else(|| anyhow!("the session index is empty"))?;
     let header: Header = serde_json::from_slice(take(len as usize).ok_or_else(|| anyhow!("the session index is cut short"))?)?;
     let mut tracks = as_tracks(&header.tracks);
+    ensure!(!tracks.is_empty() && tracks.iter().all(|t| t.timescale > 0), "the session index is damaged");
     let mut offsets: Vec<Vec<(u64, usize)>> = vec![Vec::new(); tracks.len()];
     let mut moments = Vec::new();
     let mut end = mp4::ftyp(&tracks).len() as u64 + 16;
@@ -656,6 +660,22 @@ fn finalize(path: &Path) -> Result<Option<FinishedSession>> {
 pub struct Recovered {
     pub finished: Vec<FinishedSession>,
     pub failed: usize,
+    pub unreadable: usize,
+}
+
+fn finished_before_its_index(path: &Path) -> Option<FinishedSession> {
+    let bytes = std::fs::metadata(path).ok()?.len();
+    let index = read_index(&std::fs::read(with_suffix(path, INDEX_SUFFIX)).ok()?, bytes).ok()?;
+    let seconds = mp4::probe(path)?.seconds as f32;
+    Some(FinishedSession {
+        clip: SavedClip { path: path.to_path_buf(), seconds, bytes, started_unix_ms: index.header.started_unix_ms, cursor_track: None, cursor_error: None },
+        game: index.header.game,
+        moments: index.moments,
+    })
+}
+
+fn index_is_unreadable(path: &Path) -> bool {
+    std::fs::read(with_suffix(path, INDEX_SUFFIX)).is_ok_and(|raw| read_index(&raw, u64::MAX).is_err())
 }
 
 pub fn recover(dir: &Path) -> Recovered {
@@ -664,9 +684,27 @@ pub fn recover(dir: &Path) -> Recovered {
     let suffix = format!(".{INDEX_SUFFIX}");
     let unfinished = entries.flatten().filter_map(|e| e.file_name().to_str().and_then(|n| n.strip_suffix(&suffix)).map(|n| dir.join(n)));
     for path in unfinished {
-        match finalize(&path) {
+        let (data, index) = (with_suffix(&path, DATA_SUFFIX), with_suffix(&path, INDEX_SUFFIX));
+        if matches!(data.try_exists(), Ok(false)) {
+            recovered.finished.extend(finished_before_its_index(&path));
+            let _ = std::fs::remove_file(&index);
+            continue;
+        }
+        let result = std::panic::catch_unwind(|| finalize(&path)).unwrap_or_else(|_| Err(anyhow!("an internal error stopped the recovery")));
+        match result {
             Ok(done) => recovered.finished.extend(done),
             Err(e) if in_use(&e) => {}
+            Err(e) if index_is_unreadable(&path) => {
+                switchboard_log::log!("session: {} has no readable index: {e:#}", path.display());
+                if std::fs::metadata(&data).is_ok_and(|m| m.len() == 0) {
+                    let _ = std::fs::remove_file(&data);
+                    let _ = std::fs::remove_file(&index);
+                } else if std::fs::rename(&index, with_suffix(&path, UNREADABLE_SUFFIX)).is_ok() {
+                    recovered.unreadable += 1;
+                } else {
+                    recovered.failed += 1;
+                }
+            }
             Err(e) => {
                 switchboard_log::log!("session: couldn't recover {}: {e:#}", path.display());
                 recovered.failed += 1;
@@ -683,7 +721,7 @@ fn in_use(e: &anyhow::Error) -> bool {
 fn largest_part(dir: &Path) -> u64 {
     use windows::Win32::Storage::FileSystem::{GetVolumeInformationW, GetVolumePathNameW};
     use windows::core::HSTRING;
-    let mut root = [0u16; 261];
+    let mut root = vec![0u16; dir.as_os_str().len() + 261];
     let mut kind = [0u16; 32];
     let found = unsafe {
         GetVolumePathNameW(&HSTRING::from(dir.as_os_str()), &mut root)
@@ -709,9 +747,13 @@ pub struct Cut {
     pub lead_ms: i64,
 }
 
-pub fn sweep_cuts(dir: &Path) {
+pub fn sweep_unfinished_clips(dir: &Path) {
     let Ok(files) = std::fs::read_dir(dir) else { return };
-    for path in files.flatten().map(|f| f.path()).filter(|p| p.extension().is_some_and(|x| x == CUT_WRITING)) {
+    let abandoned = |p: &PathBuf| {
+        p.extension().is_some_and(|x| x == CUT_WRITING || x == CLIP_WRITING)
+            && std::fs::metadata(p).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|age| age > LEFT_BY_AN_EARLIER_RUN))
+    };
+    for path in files.flatten().map(|f| f.path()).filter(abandoned) {
         let _ = std::fs::remove_file(path);
     }
 }
@@ -720,7 +762,10 @@ pub fn cut(source: &Path, from_ms: i64, to_ms: i64, dir: &Path, game: &str) -> R
     let mut file = File::open(source).with_context(|| format!("can't open {}", source.display()))?;
     let sources = mp4_tables(&mut file)?;
     let video = sources.iter().find(|s| s.size.is_some()).ok_or_else(|| anyhow!("this file has no video"))?;
-    let ticks = |ms: i64, scale: u32| ms.max(0) * scale as i64 / 1000;
+    ensure!(!video.reordered, "this clip can't be cut without re-encoding it. Trim it in the editor and share it instead");
+    let ticks = |ms: i64, scale: u32| (ms.max(0) as i128 * scale as i128 / 1000).min(i64::MAX as i128) as i64;
+    let length: i64 = video.samples.iter().map(|s| s.duration as i64).sum();
+    ensure!(to_ms > from_ms && ticks(from_ms, video.timescale) < length, "there is nothing to save there");
     let (mut time, mut first, mut start, mut last, mut end) = (0i64, 0usize, 0i64, 0usize, 0i64);
     for (i, s) in video.samples.iter().enumerate() {
         if s.key && time <= ticks(from_ms, video.timescale) {
@@ -732,7 +777,6 @@ pub fn cut(source: &Path, from_ms: i64, to_ms: i64, dir: &Path, game: &str) -> R
         time += s.duration as i64;
         (last, end) = (i + 1, time);
     }
-    ensure!(!video.reordered, "this clip can't be cut without re-encoding it. Trim it in the editor and share it instead");
     ensure!(last > first, "there is nothing to save there");
     let mut tracks = Vec::new();
     let mut offsets = Vec::new();
@@ -809,7 +853,10 @@ fn source_track(trak: &[u8]) -> Option<Source> {
     use mp4::{be32, be64, child};
     let mdia = child(trak, b"mdia")?;
     let mdhd = child(mdia, b"mdhd")?;
-    let timescale = if mdhd[0] == 1 { be32(mdhd, 20)? } else { be32(mdhd, 12)? };
+    let timescale = if *mdhd.first()? == 1 { be32(mdhd, 20)? } else { be32(mdhd, 12)? };
+    if timescale == 0 {
+        return None;
+    }
     let hdlr = child(mdia, b"hdlr")?;
     let video = hdlr.get(8..12)? == b"vide";
     if !video && hdlr.get(8..12)? != b"soun" {
@@ -843,7 +890,7 @@ fn source_track(trak: &[u8]) -> Option<Source> {
     if let Some(stss) = child(stbl, b"stss") {
         samples.iter_mut().for_each(|s| s.key = false);
         for k in 0..be32(stss, 4)? as usize {
-            if let Some(s) = samples.get_mut((be32(stss, 8 + k * 4)? as usize).checked_sub(1)?) {
+            if let Some(s) = (be32(stss, 8 + k * 4)? as usize).checked_sub(1).and_then(|at| samples.get_mut(at)) {
                 s.key = true;
             }
         }

@@ -293,7 +293,7 @@ impl App {
             for (i, app) in s.record_apps.iter().enumerate() {
                 ui.horizontal(|ui| {
                     ui.set_min_height(32.0);
-                    ui.label(RichText::new(super::sources::short(&app.name)).font(font(12.5)).color(TEXT_SECONDARY));
+                    ui.label(RichText::new(super::sources::short(&app.name)).font(font(12.5)).color(TEXT_SECONDARY)).on_hover_text(&app.name);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if icon_button(ui, icon::CLOSE, &format!("Stop recording {}", app.name), false).clicked() {
                             remove = Some(i);
@@ -361,8 +361,10 @@ impl App {
                     toggle(ui, &mut s.voice_save, "Save by voice");
                 });
                 if s.voice_save {
-                    row(ui, "Phrase", "Two or more words you wouldn't say by accident.", None, |ui| {
-                        let id = egui::Id::new("voice-phrase");
+                    let id = egui::Id::new("voice-phrase");
+                    let typed = ui.data(|d| d.get_temp::<String>(id));
+                    let warn = typed.filter(|t| crate::voice::too_short(t)).map(|_| format!("Too short, so \u{201c}{}\u{201d} is used instead.", crate::voice::DEFAULT_PHRASE));
+                    row(ui, "Phrase", "Two or more words you wouldn't say by accident.", warn.as_deref(), |ui| {
                         let mut text = ui.data_mut(|d| d.get_temp::<String>(id)).unwrap_or_else(|| s.voice_phrase.clone());
                         ui.set_max_width(220.0);
                         let field = text_field(ui, id, &mut text, crate::voice::DEFAULT_PHRASE, 1, 40);
@@ -430,8 +432,13 @@ impl App {
             let codecs = state.map(|st| st.codecs.clone()).unwrap_or_default();
             if codecs.len() > 1 || s.codec != VideoCodec::H264 {
                 let note = state.and_then(|st| st.info.as_ref()).and_then(|i| i.codec_note.clone());
+                let smaller: Vec<&str> = codecs.iter().filter(|c| **c != VideoCodec::H264).map(|c| c.label()).collect();
+                let h264 = match smaller.as_slice() {
+                    [one] => format!("H.264 plays everywhere. {one} makes smaller files at the same quality."),
+                    more => format!("H.264 plays everywhere. {} make smaller files at the same quality.", more.join(" and ")),
+                };
                 let desc = match s.codec {
-                    VideoCodec::H264 => "H.264 plays everywhere. HEVC and AV1 make smaller files at the same quality.",
+                    VideoCodec::H264 => h264.as_str(),
                     _ => "Smaller files at the same quality. Sharing converts clips to H.264 so they play everywhere.",
                 };
                 let mut options: Vec<(VideoCodec, &str)> = codecs.iter().map(|&c| (c, c.label())).collect();
@@ -600,6 +607,8 @@ impl App {
                     let text = crate::diagnostics::report(state, self.ui_memory.0);
                     if shell::copy_text(&text).is_ok() {
                         ui.data_mut(|d| d.insert_temp(copied_id, now));
+                    } else {
+                        self.tell(false, "The diagnostics couldn't be copied. Use Copy diagnostics below, then paste them into the issue.".into());
                     }
                     shell::open_url(&crate::diagnostics::issue_url(state));
                 }
@@ -607,7 +616,7 @@ impl App {
             if copied {
                 ui.ctx().request_repaint_after(std::time::Duration::from_secs(4));
             }
-            row(ui, "Quit Switchboard", "Stops Instant Replay and removes the tray icon.", None, |ui| {
+            row(ui, "Quit Switchboard", "Stops Instant Replay, saves any session being recorded and removes the tray icon.", None, |ui| {
                 if button(ui, Kind::Secondary, None, "Quit", true).clicked() {
                     self.link.send(Request::Quit);
                 }
@@ -742,7 +751,11 @@ impl App {
         if !open {
             return;
         }
-        let Some(st) = self.state.clone() else { return };
+        let Some(st) = self.state.clone() else {
+            ui.add_space(6.0);
+            ui.label(RichText::new("Switchboard isn't running in the background, so there's nothing to show.").font(font(12.5)).color(TEXT_DESCRIPTION));
+            return;
+        };
         let mut rows: Vec<(&str, String)> = Vec::new();
         rows.push((
             "Replay",

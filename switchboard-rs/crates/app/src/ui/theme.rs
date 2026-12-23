@@ -71,6 +71,36 @@ fn system_font(names: &[&str]) -> Option<Vec<u8>> {
     names.iter().find_map(|n| std::fs::read(dir.join("Fonts").join(n)).ok())
 }
 
+const OTHER_SCRIPTS: [&[&str]; 2] = [&["msyh.ttc", "YuGothR.ttc", "simsun.ttc", "msgothic.ttc"], &["malgun.ttf"]];
+
+fn mapped_font(names: &[&str]) -> Option<&'static [u8]> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_READ, MapViewOfFile, PAGE_READONLY};
+    static MAPPED: std::sync::Mutex<Vec<(String, &'static [u8])>> = std::sync::Mutex::new(Vec::new());
+    let dir = std::env::var_os("WINDIR").map(std::path::PathBuf::from).unwrap_or_else(|| "C:\\Windows".into());
+    names.iter().find_map(|name| {
+        let mut mapped = MAPPED.lock().unwrap();
+        if let Some(m) = mapped.iter().find(|m| m.0 == *name) {
+            return Some(m.1);
+        }
+        let file = std::fs::File::open(dir.join("Fonts").join(name)).ok()?;
+        let bytes = file.metadata().ok()?.len() as usize;
+        let view = unsafe {
+            let mapping = CreateFileMappingW(HANDLE(file.as_raw_handle()), None, PAGE_READONLY, 0, 0, None).ok()?;
+            let view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+            let _ = CloseHandle(mapping);
+            view.Value
+        };
+        if view.is_null() {
+            return None;
+        }
+        let font: &'static [u8] = unsafe { std::slice::from_raw_parts(view.cast(), bytes) };
+        mapped.push((name.to_string(), font));
+        Some(font)
+    })
+}
+
 fn install_fonts(ctx: &egui::Context) {
     let mut defs = FontDefinitions::default();
     let fallback_prop = defs.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
@@ -96,6 +126,13 @@ fn install_fonts(ctx: &egui::Context) {
     prop.extend(fallback_prop.iter().cloned());
     if icon {
         prop.push("icons".into());
+    }
+    for (i, names) in OTHER_SCRIPTS.iter().enumerate() {
+        if let Some(font) = mapped_font(names) {
+            let key = format!("script-{i}");
+            defs.font_data.insert(key.clone(), Arc::new(FontData::from_static(font)));
+            prop.push(key);
+        }
     }
     let mut strong_list = Vec::new();
     if semibold {
