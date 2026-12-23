@@ -143,10 +143,15 @@ impl Filters {
 }
 
 enum Slot {
-    Ready(egui::TextureHandle, u64),
+    Ready(Vec<Picture>),
     /// No thumbnail. The first failure retries once at the given time (a clip
     /// still being written can fail); after that it stays missing.
     Missing(Option<Instant>),
+}
+
+struct Picture {
+    tex: egui::TextureHandle,
+    used: u64,
 }
 
 /// Textures uploaded per frame, so a burst of finished thumbnails doesn't
@@ -162,6 +167,8 @@ pub enum Thumb<'a> {
     Missing,
     Loading,
 }
+
+type Loaded = (PathBuf, Option<[usize; 2]>, Option<(usize, usize, Vec<u8>)>);
 
 pub struct Library {
     pub dir: PathBuf,
@@ -185,16 +192,16 @@ pub struct Library {
     anchor: Option<PathBuf>,
 
     thumbs: HashMap<PathBuf, Slot>,
-    /// Size each thumbnail was drawn at last frame; a new size is only
+    /// Sizes each thumbnail was drawn at last frame; a new size is only
     /// requested once it holds for two frames (layout settled, resize ended).
-    drawn_size: HashMap<PathBuf, (Option<[usize; 2]>, u64)>,
+    drawn_size: HashMap<PathBuf, Vec<(Option<[usize; 2]>, u64)>>,
     /// Clips whose thumbnail already had its one retry.
     retried: HashSet<PathBuf>,
     ctx: egui::Context,
     /// In-flight requests and the pixel size each asked for.
-    requested: HashMap<PathBuf, Option<[usize; 2]>>,
+    requested: HashSet<(PathBuf, Option<[usize; 2]>)>,
     tx: mpsc::Sender<(PathBuf, Option<[usize; 2]>)>,
-    rx: mpsc::Receiver<(PathBuf, Option<(usize, usize, Vec<u8>)>)>,
+    rx: mpsc::Receiver<Loaded>,
     frame: u64,
     pub today: i32,
 }
@@ -211,8 +218,7 @@ impl Library {
             .spawn(move || {
                 super::thumbs::init();
                 // A stack: the newest request is what's on screen now, so it
-                // goes first. A newer request for the same clip replaces the
-                // older one (only the latest size matters while resizing).
+                // goes first.
                 let mut stack: Vec<(PathBuf, Option<[usize; 2]>)> = Vec::new();
                 loop {
                     if stack.is_empty() {
@@ -222,12 +228,12 @@ impl Library {
                         }
                     }
                     for job in worker_rx.try_iter() {
-                        stack.retain(|(p, _)| *p != job.0);
+                        stack.retain(|waiting| *waiting != job);
                         stack.push(job);
                     }
                     let Some((path, size)) = stack.pop() else { continue };
                     let result = super::thumbs::load_sized(&path, &thumbnails_dir(), size);
-                    if worker_tx.send((path, result)).is_err() {
+                    if worker_tx.send((path, size, result)).is_err() {
                         return;
                     }
                     ctx.request_repaint();
@@ -253,7 +259,7 @@ impl Library {
             selected: HashSet::new(),
             anchor: None,
             thumbs: HashMap::new(),
-            requested: HashMap::new(),
+            requested: HashSet::new(),
             drawn_size: HashMap::new(),
             retried: HashSet::new(),
             ctx: ui_ctx,
@@ -328,7 +334,7 @@ impl Library {
         self.total_bytes = clips.iter().map(|c| c.bytes).sum();
         let live: HashSet<&PathBuf> = clips.iter().map(|c| &c.path).collect();
         self.thumbs.retain(|p, _| live.contains(p));
-        self.requested.retain(|p, _| live.contains(p));
+        self.requested.retain(|(p, _)| live.contains(p));
         self.drawn_size.retain(|p, _| live.contains(p));
         self.selected.retain(|p| live.contains(p));
         self.meta = meta;
@@ -541,13 +547,26 @@ impl Library {
     pub fn poll(&mut self, ctx: &egui::Context) {
         let mut taken = 0;
         for _ in 0..UPLOADS_PER_FRAME {
-            let Ok((path, result)) = self.rx.try_recv() else { break };
+            let Ok((path, size, result)) = self.rx.try_recv() else { break };
             taken += 1;
-            self.requested.remove(&path);
+            let request = (path, size);
+            self.requested.remove(&request);
+            let path = request.0;
             let slot = match result {
                 Some((w, h, rgba)) => {
-                    let img = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
-                    Slot::Ready(ctx.load_texture(path.display().to_string(), img, egui::TextureOptions::LINEAR), self.frame)
+                    let mut pictures = match self.thumbs.remove(&path) {
+                        Some(Slot::Ready(pictures)) => pictures,
+                        _ => Vec::new(),
+                    };
+                    let drawn = self.drawn_size.get(&path);
+                    let on_screen = |s: Option<[usize; 2]>| drawn.is_some_and(|d| d.iter().any(|(d, at)| *d == s && at + 2 >= self.frame));
+                    pictures.retain(|p| p.tex.size() != [w, h] && on_screen(Some(p.tex.size())));
+                    if pictures.is_empty() || on_screen(size) {
+                        let img = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
+                        let tex = ctx.load_texture(path.display().to_string(), img, egui::TextureOptions::LINEAR);
+                        pictures.push(Picture { tex, used: self.frame });
+                    }
+                    Slot::Ready(pictures)
                 }
                 // Retry once, unless this already was the retry.
                 None if self.retried.insert(path.clone()) => Slot::Missing(Some(Instant::now() + MISSING_RETRY)),
@@ -561,19 +580,25 @@ impl Library {
         }
         // Keep memory bounded on large libraries: drop the least recently
         // drawn textures; they reload from the disk cache when scrolled back.
-        let ready = self.thumbs.values().filter(|s| matches!(s, Slot::Ready(..))).count();
+        let pictures = |s: &Slot| if let Slot::Ready(p) = s { p.len() } else { 0 };
+        let ready: usize = self.thumbs.values().map(pictures).sum();
         if ready > MAX_TEXTURES {
-            let mut ages: Vec<(u64, PathBuf)> = self
+            let mut ages: Vec<u64> = self
                 .thumbs
-                .iter()
-                .filter_map(|(p, s)| match s {
-                    Slot::Ready(_, used) if *used + 2 < self.frame => Some((*used, p.clone())),
-                    _ => None,
-                })
+                .values()
+                .flat_map(|s| if let Slot::Ready(p) = s { p.as_slice() } else { &[] })
+                .map(|p| p.used)
+                .filter(|used| used + 2 < self.frame)
                 .collect();
-            ages.sort();
-            for (_, p) in ages.into_iter().take(ready - MAX_TEXTURES) {
-                self.thumbs.remove(&p);
+            ages.sort_unstable();
+            if let Some(&oldest_kept) = ages.get((ready - MAX_TEXTURES).min(ages.len()).wrapping_sub(1)) {
+                self.thumbs.retain(|_, s| match s {
+                    Slot::Ready(p) => {
+                        p.retain(|p| p.used > oldest_kept);
+                        !p.is_empty()
+                    }
+                    Slot::Missing(_) => true,
+                });
             }
         }
     }
@@ -587,43 +612,39 @@ impl Library {
     /// that arrives the current texture (any size) is returned.
     pub fn thumb_sized(&mut self, path: &Path, size: Option<[usize; 2]>) -> Thumb<'_> {
         let frame = self.frame;
-        let current = match self.thumbs.get(path) {
-            Some(Slot::Ready(tex, _)) => Some(tex.size()),
+        match self.thumbs.get(path) {
             Some(Slot::Missing(Some(at))) if Instant::now() >= *at => {
                 self.thumbs.remove(path);
-                None
             }
             Some(Slot::Missing(_)) => return Thumb::Missing,
-            None => None,
-        };
+            _ => {}
+        }
         let wanted = size.filter(|s| s[0] > 0 && s[1] > 0);
-        let stale = match (current, wanted) {
-            (None, _) => true,
-            (Some(have), Some(want)) => have != want,
-            (Some(_), None) => false,
+        let drawn = self.drawn_size.entry(path.to_path_buf()).or_default();
+        let settled = drawn.iter().any(|(size, at)| *size == wanted && at + 1 >= frame);
+        drawn.retain(|(size, at)| *size != wanted && at + 1 >= frame);
+        drawn.push((wanted, frame));
+        let best = match self.thumbs.get(path) {
+            Some(Slot::Ready(pictures)) => (0..pictures.len()).max_by_key(|i| {
+                let size = pictures[*i].tex.size();
+                (wanted == Some(size), size[0])
+            }).map(|i| (i, pictures[i].tex.size())),
+            _ => None,
         };
-        let settled = match self.drawn_size.insert(path.to_path_buf(), (wanted, frame)) {
-            Some((size, at)) => size == wanted && at + 1 >= frame,
-            None => false,
-        };
+        let stale = best.is_none_or(|(_, have)| wanted.is_some_and(|want| want != have));
         if stale && !settled {
             // Settling needs one more frame; make sure an idle window draws it.
             self.ctx.request_repaint_after(Duration::from_millis(30));
         }
-        if stale && settled && self.requested.get(path) != Some(&wanted) {
-            self.requested.insert(path.to_path_buf(), wanted);
+        if stale && settled && self.requested.insert((path.to_path_buf(), wanted)) {
             let _ = self.tx.send((path.to_path_buf(), wanted));
         }
-        if current.is_none() {
-            return Thumb::Loading;
-        }
-        match self.thumbs.get_mut(path) {
-            Some(Slot::Ready(tex, used)) => {
-                *used = frame;
-                Thumb::Ready(tex)
+        match (self.thumbs.get_mut(path), best) {
+            (Some(Slot::Ready(pictures)), Some((i, _))) => {
+                pictures[i].used = frame;
+                Thumb::Ready(&pictures[i].tex)
             }
-            Some(Slot::Missing(_)) => Thumb::Missing,
-            None => Thumb::Loading,
+            _ => Thumb::Loading,
         }
     }
 

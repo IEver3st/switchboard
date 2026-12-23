@@ -73,7 +73,7 @@ One executable, three roles:
 - Nothing leaves the PC. `packs.rs` downloads pinned models on first use into `%LOCALAPPDATA%\Switchboard Native\Speech` and checks size and SHA-256: YAMNet (7.5 MB, Find moments), whisper.cpp with the small model and Silero VAD (199 MB, captions). Uninstall removes them.
 - Find moments (`listen.rs`): `media/speech.rs` decodes voices to 16 kHz mono and `media/sound_events.rs` runs YAMNet in plain Rust. It ranks laughing, shouting, several people talking and loud parts. Without the model it falls back to loudness.
 - Captions (`transcribe.rs`): one `whisper-cli` run per voice track at below-normal priority, in a job object tied to the window, so closing the window or cancelling ends it. Work files live in the Speech folder, and leftovers are removed when the window next opens.
-- Save by voice (`voice.rs`): the in-process Windows speech recognizer (SAPI 5) on its own 16 kHz microphone stream, one thread, alive only while an engine runs and the setting is on. A dictation grammar competes with the phrase so ordinary talk doesn't trigger it. The setting is hidden when Windows has no recognizer.
+- Save by voice (`voice.rs`): the service runs `switchboard --voice <phrase> <microphone>` while an engine runs and the setting is on. That helper opens its own 16 kHz microphone stream and feeds sherpa-onnx's 3.3M-parameter keyword model, one CPU thread, about 3% of a core and 55 MB. It prints `heard`, `listening` or `problem …` lines; the service saves the clip. It skips decoding after 2 s of silence. The helper keeps the model and its DLLs out of the recorder, so stopping is a process kill and a crash there can't end a recording. The model and runtime (25 MB) download on first use into the Speech folder. Phrases are spelled with the model's own word pieces, so only English works. Windows' SAPI recognizer was dropped: next to dictation it missed real speech, and alone it fired 25 times in 10 minutes of game talk.
 - Vertical clips (`ui/vertical.rs`): one background job in the window exports each picked moment at up to 1080x1920 and about 24 Mbps. Closing the window cancels it.
 
 ## FFmpeg provisioning
@@ -97,7 +97,8 @@ Recording, saving and editing never use FFmpeg. Sharing locates it in order: `SW
 | `app/media_host.rs` | 33 ms, 16 ms while framing moves or the preview is zoomed in (`STATUS_INTERVAL`, `FAST_STATUS_INTERVAL`) | Playback position to window | Playback pauses |
 | `app/media_host.rs` | 10 ms | Freeze frames and segment ends | Playback pauses |
 | `app/media_client.rs` | 3 s (`LINGER`) | Keep media host warm between clips | Linger expires |
-| `app/voice.rs` | 10 s (`RETRY_MS`) | Reopen a microphone that is missing or failed | Microphone opens, setting off or no engine |
+| `app/voice.rs` helper | 10 s (`MIC_RETRY`) | Reopen a microphone that is missing or failed | Microphone opens, setting off or no engine |
+| `app/voice.rs` | 10 s doubling to 10 min (`FIRST_RETRY`, `LAST_RETRY`) | Restart voice recognition after a failed download or a crash | Helper runs, setting off or no engine |
 | `app/transcribe.rs` | 100 ms | Caption progress and cancel | Transcription ends |
 | `app/ui/vertical.rs` | 100 ms | Cancel check between export progress messages | Export ends |
 | `app/ui/library.rs` | 10 s (`MISSING_RETRY`) | Re-check clips whose files were missing | Window closes |

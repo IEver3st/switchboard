@@ -354,33 +354,37 @@ impl App {
             let hotkey_error = state.and_then(|st| st.hotkey_error.clone()).map(|e| format!("Unavailable: {e}"));
             let warn = self.hint_for(Shortcut::Save).or(hotkey_error);
             row(ui, "Save shortcut", "Works while games are focused.", warn.as_deref(), |ui| self.hotkey_recorder(ui, s, Shortcut::Save));
-            if state.is_some_and(|st| st.voice_ready) {
-                let problem = state.and_then(|st| st.voice_problem.as_deref());
-                let desc = format!("Say \u{201c}{}\u{201d} instead of pressing the shortcut. Speech stays on this PC.", s.voice_phrase);
-                row(ui, "Save by voice", &desc, problem, |ui| {
-                    toggle(ui, &mut s.voice_save, "Save by voice");
-                });
-                if s.voice_save {
-                    let id = egui::Id::new("voice-phrase");
-                    let typed = ui.data(|d| d.get_temp::<String>(id));
-                    let warn = typed.filter(|t| crate::voice::too_short(t)).map(|_| format!("Too short, so \u{201c}{}\u{201d} is used instead.", crate::voice::DEFAULT_PHRASE));
-                    row(ui, "Phrase", "Two or more words you wouldn't say by accident.", warn.as_deref(), |ui| {
-                        let mut text = ui.data_mut(|d| d.get_temp::<String>(id)).unwrap_or_else(|| s.voice_phrase.clone());
-                        ui.set_max_width(220.0);
-                        let field = text_field(ui, id, &mut text, crate::voice::DEFAULT_PHRASE, 1, 40);
-                        if field.lost_focus() {
-                            s.voice_phrase = crate::voice::clean_phrase(&text);
-                        }
-                        let typing = field.has_focus();
-                        ui.data_mut(|d| {
-                            if typing {
-                                d.insert_temp(id, text);
-                            } else {
-                                d.remove_temp::<String>(id);
-                            }
-                        });
-                    });
+            let problem = state.and_then(|st| st.voice_problem.as_deref());
+            let desc = match state.and_then(|st| st.voice_downloading) {
+                Some(percent) => format!("Downloading voice recognition\u{2026} {percent}%"),
+                None => {
+                    let download = crate::packs::voice_download_mb().map(|mb| format!(" The first time downloads {mb} MB.")).unwrap_or_default();
+                    format!("Say \u{201c}{}\u{201d} instead of pressing the shortcut. Speech stays on this PC.{download}", s.voice_phrase)
                 }
+            };
+            row(ui, "Save by voice", &desc, problem, |ui| {
+                toggle(ui, &mut s.voice_save, "Save by voice");
+            });
+            if s.voice_save {
+                let id = egui::Id::new("voice-phrase");
+                let typed = ui.data(|d| d.get_temp::<String>(id));
+                let warn = typed.filter(|t| crate::voice::too_short(t)).map(|_| format!("Too short, so \u{201c}{}\u{201d} is used instead.", crate::voice::DEFAULT_PHRASE));
+                row(ui, "Phrase", "Two or more words you wouldn't say by accident.", warn.as_deref(), |ui| {
+                    let mut text = ui.data_mut(|d| d.get_temp::<String>(id)).unwrap_or_else(|| s.voice_phrase.clone());
+                    ui.set_max_width(220.0);
+                    let field = text_field(ui, id, &mut text, crate::voice::DEFAULT_PHRASE, 1, 40);
+                    if field.lost_focus() {
+                        s.voice_phrase = crate::voice::clean_phrase(&text);
+                    }
+                    let typing = field.has_focus();
+                    ui.data_mut(|d| {
+                        if typing {
+                            d.insert_temp(id, text);
+                        } else {
+                            d.remove_temp::<String>(id);
+                        }
+                    });
+                });
             }
             row(ui, "Notices", "A small notice in the corner when a clip saves or a session starts. It never takes focus from your game.", None, |ui| {
                 toggle(ui, &mut s.show_toast, "Notices");

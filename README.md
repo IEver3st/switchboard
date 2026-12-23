@@ -30,7 +30,7 @@ It is one small native program written in Rust. There is no browser engine, no b
 - Game, Chat and Microphone are recorded on separate audio tracks. Game is every app except Discord, Chat is Discord (picked up even if you open it after replay starts), and each can instead follow a specific output device (useful with SteelSeries Sonar or similar mixers).
 - Replay picks up again by itself after the PC sleeps, and restarts itself if capture stops.
 - A global shortcut saves the clip, and a small notice confirms it without taking focus from your game.
-- **Save by voice** (off by default): say "clip that", or a phrase you choose, instead of pressing the shortcut. Windows recognizes it on your PC.
+- **Save by voice** (off by default): say "clip that", or a phrase you choose, instead of pressing the shortcut. It listens on your PC, for English phrases, after a one-time 25 MB download.
 - Up to 4K at 30, 60, 120 or 144 fps, with Standard, High and Ultra quality.
 - **Show cursor** draws the mouse pointer into the video. **Record cursor track** (on by default) saves a `<clip>.cursor.json` beside each clip with the pointer's path and clicks on the clip's timeline, so an editor can draw its own cursor. Only the pointer position and the left, right and middle buttons are recorded. Moving a clip to the Recycle Bin from Switchboard takes its cursor track with it.
 

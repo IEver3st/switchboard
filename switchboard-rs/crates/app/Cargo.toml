@@ -27,7 +27,7 @@ tray-icon = "0.26"
 global-hotkey = "0.8"
 png = "0.18"
 windows-numerics = "0.3"
-windows-core = "0.62"
+bzip2 = "0.6"
 
 [dependencies.windows]
 version = "0.62"
@@ -41,7 +41,6 @@ features = [
   "Win32_Media_Audio",
   "Win32_Media_KernelStreaming",
   "Win32_Media_MediaFoundation",
-  "Win32_Media_Speech",
   "Win32_Networking_WinHttp",
   "Win32_Security",
   "Win32_Security_Cryptography",

@@ -11,7 +11,7 @@ use switchboard_capture::{
     process_memory, session,
 };
 
-use crate::voice::Listener;
+use crate::voice::{Listener, Status};
 use crate::auto::Auto;
 use crate::library_index::{CaptureSource, EventMarker, LibraryIndex, clean_title};
 use crate::protocol::{CondensedPart, Event, ReplayState, Request, ServiceState, SessionPart, SessionState};
@@ -169,7 +169,6 @@ struct Service<'a> {
     auto: Option<Auto>,
     updater: crate::update::Updater,
     voice: Option<Listener>,
-    voice_ready: Option<bool>,
     start_problem: Option<String>,
     saves: Arc<()>,
 }
@@ -218,7 +217,6 @@ pub fn run(
         main,
         auto: None,
         voice: None,
-        voice_ready: None,
         start_problem: None,
         saves: Arc::new(()),
     };
@@ -522,7 +520,6 @@ impl Service<'_> {
                 Request::RefreshDevices => {
                     self.follow_display();
                     self.audio_devices = list_audio_devices();
-                    self.voice_ready.get_or_insert_with(crate::voice::available);
                     if self.codecs.as_ref().is_none_or(|c| c.0 != self.settings.display_index) {
                         self.codecs = Some((self.settings.display_index, switchboard_capture::recordable_codecs(self.settings.display_index)));
                     }
@@ -1359,6 +1356,7 @@ impl Service<'_> {
     }
 
     fn state(&self) -> ServiceState {
+        let voice = self.voice.as_ref().map(Listener::status).unwrap_or_default();
         ServiceState {
             settings: self.settings.clone(),
             replay: if self.settings.replay_enabled { self.replay.clone() } else { ReplayState::Off },
@@ -1372,8 +1370,14 @@ impl Service<'_> {
             record_hotkey_error: self.record_hotkey_error.clone(),
             session: self.session_state(),
             session_hourly: self.session_hourly(),
-            voice_ready: self.voice_ready.unwrap_or(false),
-            voice_problem: self.voice.as_ref().and_then(Listener::problem),
+            voice_downloading: match voice {
+                Status::Downloading(percent) => Some(percent),
+                _ => None,
+            },
+            voice_problem: match voice {
+                Status::Problem(why) => Some(why),
+                _ => None,
+            },
             guide_error: self.guide_error.clone(),
             saving: self.saving,
             service_memory: process_memory().0,
