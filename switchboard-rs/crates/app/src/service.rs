@@ -319,7 +319,8 @@ impl Service<'_> {
                 if let Some(dir) = unfinished.first() {
                     let text = format!("It's kept in {}. Switchboard tries again the next time it starts.", dir.display());
                     self.main.toast(false, "Couldn't recover a session".into(), text);
-                } else if let Some(dir) = unreadable {
+                }
+                if let Some(dir) = unreadable {
                     self.main.toast(false, "A session was too damaged to recover".into(), format!("What was recorded is kept in {}.", dir.display()));
                 }
                 for s in &finished {
@@ -1585,7 +1586,8 @@ fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
 }
 
 fn is_driver_missing(err: &str) -> bool {
-    err.to_ascii_lowercase().contains("0x887a0004")
+    let lower = err.to_ascii_lowercase();
+    lower.contains("0x887a0004") || lower.contains("0x887a0022")
 }
 
 fn is_device_lost(err: &str) -> bool {

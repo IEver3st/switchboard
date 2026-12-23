@@ -51,6 +51,8 @@ pub struct ClipMeta {
 pub struct LibraryIndex {
     #[serde(default)]
     pub clips: BTreeMap<String, ClipMeta>,
+    #[serde(skip)]
+    unread: bool,
 }
 
 pub fn index_path() -> PathBuf {
@@ -59,25 +61,37 @@ pub fn index_path() -> PathBuf {
 
 impl LibraryIndex {
     pub fn load() -> LibraryIndex {
-        let Ok(Some(bytes)) = files::read(&index_path()) else { return LibraryIndex::default() };
+        let read = files::read(&index_path());
+        let unread = read.is_err();
+        let Ok(Some(bytes)) = read else { return LibraryIndex { unread, ..Default::default() } };
         serde_json::from_slice(&bytes).unwrap_or_else(|_| LibraryIndex::readable_part(&bytes))
     }
 
     fn readable_part(bytes: &[u8]) -> LibraryIndex {
         let Ok(mut raw) = serde_json::from_slice::<serde_json::Value>(bytes) else { return LibraryIndex::default() };
         let Some(clips) = raw.get_mut("clips").and_then(|c| c.as_object_mut()).map(std::mem::take) else { return LibraryIndex::default() };
-        LibraryIndex { clips: clips.into_iter().filter_map(|(file, meta)| Some((file, serde_json::from_value(meta).ok()?))).collect() }
+        LibraryIndex { clips: clips.into_iter().filter_map(|(file, meta)| Some((file, serde_json::from_value(meta).ok()?))).collect(), unread: false }
     }
 
     pub fn repair() {
         let path = index_path();
-        if files::read(&path).is_ok_and(|b| b.is_some_and(|b| serde_json::from_slice::<LibraryIndex>(&b).is_err())) {
-            keep_damaged(&path);
-            let _ = LibraryIndex::load().save();
+        let Ok(Some(bytes)) = files::read(&path) else { return };
+        if serde_json::from_slice::<LibraryIndex>(&bytes).is_err() && keep_damaged(&path).is_ok() {
+            let _ = LibraryIndex::readable_part(&bytes).save();
         }
     }
 
-    pub fn save(&self) -> std::io::Result<()> {
+    pub fn save(&mut self) -> std::io::Result<()> {
+        if self.unread {
+            let known = LibraryIndex::load();
+            if known.unread {
+                return Err(std::io::Error::other("the clip index is in use by another app"));
+            }
+            for (file, meta) in known.clips {
+                self.clips.entry(file).or_insert(meta);
+            }
+            self.unread = false;
+        }
         files::write(&index_path(), &serde_json::to_vec(self).map_err(std::io::Error::other)?)
     }
 

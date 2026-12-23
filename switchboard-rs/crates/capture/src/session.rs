@@ -667,6 +667,10 @@ fn finished_before_its_index(path: &Path) -> Option<FinishedSession> {
     let bytes = std::fs::metadata(path).ok()?.len();
     let index = read_index(&std::fs::read(with_suffix(path, INDEX_SUFFIX)).ok()?, bytes).ok()?;
     let seconds = mp4::probe(path)?.seconds as f32;
+    let recorded = index.tracks[0].samples.iter().map(|s| s.duration as u64).sum::<u64>() as f64 / VIDEO_TS as f64;
+    if bytes <= index.end || (recorded - seconds as f64).abs() > 1.0 {
+        return None;
+    }
     Some(FinishedSession {
         clip: SavedClip { path: path.to_path_buf(), seconds, bytes, started_unix_ms: index.header.started_unix_ms, cursor_track: None, cursor_error: None },
         game: index.header.game,
@@ -686,6 +690,9 @@ pub fn recover(dir: &Path) -> Recovered {
     for path in unfinished {
         let (data, index) = (with_suffix(&path, DATA_SUFFIX), with_suffix(&path, INDEX_SUFFIX));
         if matches!(data.try_exists(), Ok(false)) {
+            if exclusive().open(&index).is_err() {
+                continue;
+            }
             recovered.finished.extend(finished_before_its_index(&path));
             let _ = std::fs::remove_file(&index);
             continue;

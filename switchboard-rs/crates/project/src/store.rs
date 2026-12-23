@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::{AudioAsset, DRAFT_RETENTION_MS, Project, files};
@@ -23,6 +23,7 @@ struct Manifest {
 pub struct Store {
     dir: PathBuf,
     manifest: Manifest,
+    unread: bool,
 }
 
 const SET_ASIDE: &str = "manifest.invalid-";
@@ -58,28 +59,23 @@ pub fn clips_in_use(dir: &Path) -> Result<ClipsInUse> {
     Ok(ClipsInUse(manifests))
 }
 
+fn load(dir: &Path) -> std::io::Result<Manifest> {
+    let path = dir.join("manifest.json");
+    let Some(bytes) = files::read(&path)? else { return Ok(Manifest::default()) };
+    match serde_json::from_slice::<Manifest>(&bytes) {
+        Ok(mut m) => {
+            m.drafts = m.drafts.into_iter().map(Project::sanitized).collect();
+            Ok(m)
+        }
+        Err(_) => std::fs::rename(&path, dir.join(format!("{SET_ASIDE}{}.json", crate::now_ms()))).map(|()| Manifest::default()),
+    }
+}
+
 impl Store {
     /// Opens `dir/manifest.json`. A corrupt manifest is set aside, not lost.
     pub fn open(dir: &Path) -> Store {
-        let path = dir.join("manifest.json");
-        let manifest = match files::read(&path) {
-            Ok(None) => Manifest::default(),
-            Ok(Some(bytes)) => match serde_json::from_slice::<Manifest>(&bytes) {
-                Ok(mut m) => {
-                    m.drafts = m.drafts.into_iter().map(Project::sanitized).collect();
-                    m
-                }
-                Err(_) => {
-                    let _ = std::fs::rename(&path, dir.join(format!("{SET_ASIDE}{}.json", crate::now_ms())));
-                    Manifest::default()
-                }
-            },
-            Err(_) => {
-                let _ = std::fs::rename(&path, dir.join(format!("{SET_ASIDE}{}.json", crate::now_ms())));
-                Manifest::default()
-            }
-        };
-        Store { dir: dir.to_path_buf(), manifest }
+        let loaded = load(dir);
+        Store { dir: dir.to_path_buf(), unread: loaded.is_err(), manifest: loaded.unwrap_or_default() }
     }
 
     pub fn audio_dir(&self) -> PathBuf {
@@ -129,7 +125,18 @@ impl Store {
         self.flush()
     }
 
-    fn flush(&self) -> Result<()> {
+    fn flush(&mut self) -> Result<()> {
+        if self.unread {
+            let Manifest { assets, drafts, .. } = load(&self.dir).context("your projects file is in use by another app")?;
+            let new = |id: &str, ids: &[String]| !ids.iter().any(|i| i == id);
+            let (known_assets, known): (Vec<_>, Vec<_>) = (
+                self.manifest.assets.iter().map(|a| a.id.clone()).collect(),
+                self.manifest.drafts.iter().map(|d| d.id.clone()).collect(),
+            );
+            self.manifest.assets.extend(assets.into_iter().filter(|a| new(&a.id, &known_assets)));
+            self.manifest.drafts.extend(drafts.into_iter().filter(|d| new(&d.id, &known)));
+            self.unread = false;
+        }
         let mut m = self.manifest.clone();
         m.schema_version = 1;
         Ok(files::write(&self.dir.join("manifest.json"), &serde_json::to_vec(&m)?)?)

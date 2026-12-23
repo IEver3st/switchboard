@@ -45,7 +45,7 @@ pub(super) fn meta_line(c: &Clip, today: i32, grouped: bool) -> String {
         (CaptureSource::Auto, None) => "Auto capture".into(),
         (CaptureSource::Manual, _) => "Manual capture".into(),
     };
-    if c.title.strip_prefix("SB ").unwrap_or(&c.title).starts_with(&c.game) {
+    if !c.game.is_empty() && c.title.strip_prefix("SB ").unwrap_or(&c.title).starts_with(&c.game) {
         return how;
     }
     let when = if grouped { clock_time(c.local) } else { short_when(c, today) };

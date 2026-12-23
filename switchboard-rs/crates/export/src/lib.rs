@@ -296,7 +296,7 @@ impl<'a> Ctx<'a> {
         if job.music_path.as_deref().is_some_and(|m| path_key(m) == out) {
             bail!("Choose a different file name so the imported music stays intact.");
         }
-        if p.music.is_some() && job.music_path.is_none() {
+        if p.music.as_ref().is_some_and(|m| !m.muted) && job.music_path.is_none() {
             bail!("The imported music file is missing. Replace it or remove the music track before exporting.");
         }
         let duration_ms = p.segments.iter().map(Segment::duration_ms).sum::<i64>().max(1);

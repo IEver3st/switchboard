@@ -257,9 +257,12 @@ impl App {
     }
 
     fn cut_moments(&mut self, ed: &mut Editor, at: &[i64]) {
-        let sent = at.iter().all(|at| self.cut_range(ed, *at));
-        let text = if sent { "Saving to your clips." } else { "Switchboard isn't running in the background, so nothing was saved." };
-        ed.moments.outcome = Some(text.into());
+        let sent = at.iter().take_while(|at| self.cut_range(ed, **at)).count();
+        ed.moments.outcome = Some(match sent {
+            n if n == at.len() => "Saving to your clips.".into(),
+            0 => "Switchboard isn't running in the background, so nothing was saved.".into(),
+            n => format!("Switchboard stopped running in the background. {n} of {} were sent to save.", at.len()),
+        });
     }
 
     fn cut_range(&mut self, ed: &Editor, at: i64) -> bool {

@@ -2,6 +2,7 @@
 //! file; the UI edits a copy and sends it back through IPC.
 
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 
 use serde::{Deserialize, Serialize};
 use switchboard_capture::{AppChoice, EngineConfig, Quality, VideoCodec};
@@ -190,17 +191,25 @@ impl Default for Settings {
     }
 }
 
-pub fn keep_damaged(path: &std::path::Path) {
+static UNREAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn keep_damaged(path: &std::path::Path) -> std::io::Result<()> {
     let copy = path.with_extension(format!("invalid-{}.json", switchboard_project::now_ms()));
     match std::fs::copy(path, &copy) {
-        Ok(_) => switchboard_log::log!("{} was damaged; the original is kept as {}", path.display(), copy.display()),
-        Err(e) => switchboard_log::log!("{} is damaged and couldn't be copied: {e}", path.display()),
+        Ok(_) => switchboard_log::log!("{} couldn't be read; the original is kept as {}", path.display(), copy.display()),
+        Err(e) => {
+            switchboard_log::log!("{} couldn't be read or copied: {e}", path.display());
+            return Err(e);
+        }
     }
+    Ok(())
 }
 
 impl Settings {
     pub fn load() -> Settings {
-        let Ok(Some(bytes)) = files::read(&settings_path()) else { return Settings::default() };
+        let read = files::read(&settings_path());
+        UNREAD.store(read.is_err(), Ordering::Relaxed);
+        let Ok(Some(bytes)) = read else { return Settings::default() };
         serde_json::from_slice::<Settings>(&bytes).unwrap_or_else(|_| Settings::readable_part(&bytes)).sanitized()
     }
 
@@ -219,13 +228,17 @@ impl Settings {
 
     pub fn repair() {
         let path = settings_path();
-        if files::read(&path).is_ok_and(|b| b.is_some_and(|b| serde_json::from_slice::<Settings>(&b).is_err())) {
-            keep_damaged(&path);
-            let _ = Settings::load().save();
+        let Ok(Some(bytes)) = files::read(&path) else { return };
+        if serde_json::from_slice::<Settings>(&bytes).is_err() && keep_damaged(&path).is_ok() {
+            let _ = Settings::readable_part(&bytes).sanitized().save();
         }
     }
 
     pub fn save(&self) -> std::io::Result<()> {
+        if UNREAD.load(Ordering::Relaxed) {
+            keep_damaged(&settings_path())?;
+            UNREAD.store(false, Ordering::Relaxed);
+        }
         files::write(&settings_path(), &serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?)
     }
 

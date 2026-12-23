@@ -356,8 +356,10 @@ apad=whole_dur=12.000,atrim=duration=12.000,volume='(1)*(1-gte(t,4)*lt(t,5))':ev
     let plan = super::plan(&j2, &amf()).unwrap();
     assert!(!plan.include_voice);
     assert_eq!(plan.steps.last().unwrap().kind, StepKind::Concat);
-    // Music without a file path is refused.
+    // Music without a file path is refused, unless it is muted.
     j2.music_path = None;
+    assert!(super::plan(&j2, &amf()).is_ok());
+    j2.project.music.as_mut().unwrap().muted = false;
     assert!(super::plan(&j2, &amf()).is_err());
 }
 

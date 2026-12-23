@@ -325,7 +325,7 @@ impl App {
                 return;
             }
             let failed = ready || offline || matches!(share.ffmpeg, FfmpegState::Failed { .. });
-            if failed && !share.retried {
+            if failed && !offline && !share.retried {
                 share.retried = true;
                 share.retry = true;
             }
@@ -571,9 +571,13 @@ impl App {
         if let Some(share) = self.share.as_mut()
             && std::mem::take(&mut share.retry)
         {
-            share.phase = Phase::Installing;
-            share.asked = Some(share.ffmpeg.clone());
-            self.link.send(Request::InstallFfmpeg);
+            if self.link.send(Request::InstallFfmpeg) {
+                share.phase = Phase::Installing;
+                share.asked = Some(share.ffmpeg.clone());
+            } else {
+                share.phase = Phase::NeedsFfmpeg;
+                self.start_service();
+            }
         }
     }
 }

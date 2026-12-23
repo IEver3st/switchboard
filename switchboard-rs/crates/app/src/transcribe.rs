@@ -315,7 +315,7 @@ fn words(json: &Path, from_ms: i64, to_ms: i64) -> Result<Vec<CaptionWord>> {
                 continue;
             }
         }
-        let text: String = text.chars().filter(|c| !matches!(c, '\u{266a}' | '\u{266b}' | '\u{fffd}' | '[' | '(' | '*')).collect();
+        let text: String = text.chars().filter(|c| !matches!(c, '\u{266a}' | '\u{266b}' | '\u{fffd}' | '[' | ']' | '(' | ')' | '*')).collect();
         if text.is_empty() {
             continue;
         }

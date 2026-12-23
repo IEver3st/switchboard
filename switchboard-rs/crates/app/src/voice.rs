@@ -37,14 +37,18 @@ const COMMAND: u64 = 1;
 const ORDINARY_SPEECH: u64 = 2;
 
 pub fn too_short(text: &str) -> bool {
-    text.chars().filter(|c| c.is_alphanumeric() || *c == ' ').count() < SHORTEST_PHRASE
+    spoken(text).chars().count() < SHORTEST_PHRASE
 }
 
 pub fn clean_phrase(text: &str) -> String {
+    if too_short(text) { DEFAULT_PHRASE.into() } else { spoken(text) }
+}
+
+fn spoken(text: &str) -> String {
     let kept: String = text.chars().map(|c| if c.is_alphanumeric() || c == '\'' { c } else { ' ' }).collect();
     let words: Vec<&str> = kept.split_whitespace().take(PHRASE_WORDS).collect();
     let phrase: String = words.join(" ").chars().take(PHRASE_CHARS).collect();
-    if phrase.trim().chars().count() < SHORTEST_PHRASE { DEFAULT_PHRASE.into() } else { phrase.trim().to_string() }
+    phrase.trim().to_string()
 }
 
 struct Event(HANDLE);
