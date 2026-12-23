@@ -1,7 +1,8 @@
-use std::io::Write;
+use std::io::{BufReader, Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 
 use anyhow::{Context, Result, bail};
@@ -41,6 +42,27 @@ const WHISPER: Download = Download {
     bytes: 8_194_445,
     sha256: "49dcc16de826f20bd53d44f947a1ae49dfa81f86cad67a64d80820cb192d674a",
 };
+const PHRASE_ENGINE: Download = Download {
+    name: "sherpa-onnx-2.0.4.tar.bz2",
+    url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-win-x64-shared-MT-MinSizeRel-no-tts-lib.tar.bz2",
+    bytes: 7_168_064,
+    sha256: "b4bd82e3e7aa3ea41e1f2f086fbcf6bc0189dbef86e7fd1cfc813c90e434e302",
+};
+const PHRASE_MODEL: Download = Download {
+    name: "kws-zipformer-gigaspeech-3.3m.tar.bz2",
+    url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.tar.bz2",
+    bytes: 17_626_723,
+    sha256: "f170013b4716e41b62b9bfd809687c207cef798ef9bc6534d524e17af9b6561a",
+};
+const PHRASES_DIR: &str = "phrases-2.0.4";
+const PHRASE_ENGINE_FILES: [&str; 2] = ["sherpa-onnx-c-api.dll", "onnxruntime.dll"];
+const PHRASE_MODEL_FILES: [&str; 5] = [
+    "encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
+    "decoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
+    "joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx",
+    "tokens.txt",
+    "bpe.model",
+];
 const WHISPER_DIR: &str = "whisper-1.9.2";
 const WHISPER_FILES: [&str; 5] = ["whisper-cli.exe", "whisper.dll", "ggml.dll", "ggml-base.dll", "ggml-cpu-*.dll"];
 
@@ -48,6 +70,15 @@ pub struct CaptionTools {
     pub program: PathBuf,
     pub words: PathBuf,
     pub voices: PathBuf,
+}
+
+pub struct VoiceTools {
+    pub library: PathBuf,
+    pub encoder: PathBuf,
+    pub decoder: PathBuf,
+    pub joiner: PathBuf,
+    pub tokens: PathBuf,
+    pub vocabulary: PathBuf,
 }
 
 pub fn dir() -> PathBuf {
@@ -97,6 +128,84 @@ pub fn caption_tools(cancel: &AtomicBool, progress: &dyn Fn(f32)) -> Result<Capt
         }
     }
     Ok(CaptionTools { program: whisper(), words: dir().join(WORDS.name), voices: dir().join(VOICES.name) })
+}
+
+pub fn voice_tools_ready() -> Option<VoiceTools> {
+    let dir = dir().join(PHRASES_DIR);
+    let [library, runtime] = PHRASE_ENGINE_FILES.map(|f| dir.join(f));
+    let [encoder, decoder, joiner, tokens, vocabulary] = PHRASE_MODEL_FILES.map(|f| dir.join(f));
+    let tools = VoiceTools { library, encoder, decoder, joiner, tokens, vocabulary };
+    [&runtime, &tools.library, &tools.encoder, &tools.decoder, &tools.joiner, &tools.tokens, &tools.vocabulary].iter().all(|f| f.is_file()).then_some(tools)
+}
+
+pub fn voice_download_mb() -> Option<u64> {
+    voice_tools_ready().is_none().then(|| (PHRASE_ENGINE.bytes + PHRASE_MODEL.bytes).div_ceil(1_000_000))
+}
+
+pub fn voice_tools(cancel: &AtomicBool, progress: &dyn Fn(f32)) -> Result<VoiceTools> {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(tools) = voice_tools_ready() {
+        return Ok(tools);
+    }
+    let staging = dir().join(format!("{PHRASES_DIR}.{}.part", std::process::id()));
+    let _ = std::fs::remove_dir_all(&staging);
+    std::fs::create_dir_all(&staging).with_context(|| format!("couldn't create {}", staging.display()))?;
+    let result = fetch_voice_tools(&staging, cancel, progress);
+    let _ = std::fs::remove_dir_all(&staging);
+    result?;
+    voice_tools_ready().context("the voice recognition files are incomplete")
+}
+
+fn fetch_voice_tools(staging: &Path, cancel: &AtomicBool, progress: &dyn Fn(f32)) -> Result<()> {
+    let total = (PHRASE_ENGINE.bytes + PHRASE_MODEL.bytes) as f32;
+    let mut before = 0;
+    for (d, wanted) in [(&PHRASE_ENGINE, &PHRASE_ENGINE_FILES[..]), (&PHRASE_MODEL, &PHRASE_MODEL_FILES[..])] {
+        fetch(d, cancel, &|done| progress((before + done) as f32 / total))?;
+        let archive = dir().join(d.name);
+        let unpacked = unpack_tar_bz2(&archive, wanted, staging);
+        let _ = std::fs::remove_file(&archive);
+        unpacked?;
+        before += d.bytes;
+    }
+    let ready = dir().join(PHRASES_DIR);
+    let _ = std::fs::remove_dir_all(&ready);
+    std::fs::rename(staging, ready).context("couldn't move voice recognition into place")
+}
+
+fn unpack_tar_bz2(archive: &Path, wanted: &[&str], into: &Path) -> Result<()> {
+    const BLOCK: u64 = 512;
+    let mut tar = bzip2::read::MultiBzDecoder::new(BufReader::new(std::fs::File::open(archive)?));
+    let mut left = wanted.len();
+    let mut long_name: Option<String> = None;
+    while left > 0 {
+        let mut header = [0u8; BLOCK as usize];
+        tar.read_exact(&mut header).context("the download is missing files")?;
+        let text = |range: std::ops::Range<usize>| String::from_utf8_lossy(&header[range]).trim_matches(['\0', ' ']).to_string();
+        if header[0] == 0 {
+            bail!("the download is missing files");
+        }
+        let size = u64::from_str_radix(&text(124..136), 8).context("the download is damaged")?;
+        let mut body = tar.by_ref().take(size.next_multiple_of(BLOCK));
+        if matches!(header[156], b'L' | b'x') {
+            let mut value = String::new();
+            body.read_to_string(&mut value).context("the download is damaged")?;
+            let value = value.trim_end_matches('\0');
+            let name = if header[156] == b'L' { Some(value) } else { value.lines().find_map(|l| l.split_once(" path=")).map(|(_, p)| p) };
+            long_name = name.map(str::to_string);
+            continue;
+        }
+        let name = long_name.take().unwrap_or_else(|| text(0..100));
+        let file = name.rsplit('/').next().unwrap_or_default();
+        if wanted.contains(&file) {
+            let mut out = std::fs::File::create(into.join(file)).context("couldn't unpack the download")?;
+            std::io::copy(&mut body.by_ref().take(size), &mut out).context("couldn't unpack the download")?;
+            out.sync_all()?;
+            left -= 1;
+        }
+        std::io::copy(&mut body, &mut std::io::sink()).context("couldn't unpack the download")?;
+    }
+    Ok(())
 }
 
 fn fetch(d: &Download, cancel: &AtomicBool, progress: &dyn Fn(u64)) -> Result<()> {

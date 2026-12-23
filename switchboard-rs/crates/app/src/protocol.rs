@@ -111,7 +111,7 @@ pub struct ServiceState {
     #[serde(default)]
     pub session_hourly: Option<u64>,
     #[serde(default)]
-    pub voice_ready: bool,
+    pub voice_downloading: Option<u8>,
     #[serde(default)]
     pub voice_problem: Option<String>,
     /// Why the framing guide couldn't be shown, if it couldn't.

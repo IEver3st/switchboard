@@ -59,6 +59,10 @@ fn main() -> anyhow::Result<()> {
         start_log("media");
         return media_host::run();
     }
+    if args.first().map(String::as_str) == Some(voice::HELPER_ARG) {
+        start_log("voice");
+        return voice::helper(args.get(1).map_or(voice::DEFAULT_PHRASE, |p| p), args.get(2).map_or("", |d| d));
+    }
     if args.first().map(String::as_str) == Some("--review-shot") {
         let num = |i: usize, d: f32| args.get(i).and_then(|v| v.parse().ok()).unwrap_or(d);
         let out = std::path::PathBuf::from(args.get(1).cloned().unwrap_or_else(|| "review.png".into()));

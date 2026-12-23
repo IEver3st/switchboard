@@ -143,7 +143,6 @@ pub fn review_shot(out: &Path, w: f32, h: f32, scale: f32, scenario: &str, scrol
                 }
             }
             if scenario == "settings-sessions" {
-                st.voice_ready = true;
                 st.settings.voice_save = true;
                 st.settings.session_video = crate::settings::SessionVideo::Smaller;
                 st.settings.session_limit_gb = Some(250);
