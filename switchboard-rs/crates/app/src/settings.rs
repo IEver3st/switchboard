@@ -2,10 +2,11 @@
 //! file; the UI edits a copy and sends it back through IPC.
 
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 
 use serde::{Deserialize, Serialize};
 use switchboard_capture::{AppChoice, EngineConfig, Quality, VideoCodec};
-use switchboard_project::{CaptionStyle, Facecam};
+use switchboard_project::{CaptionStyle, Facecam, files};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -190,21 +191,55 @@ impl Default for Settings {
     }
 }
 
+static UNREAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn keep_damaged(path: &std::path::Path) -> std::io::Result<()> {
+    let copy = path.with_extension(format!("invalid-{}.json", switchboard_project::now_ms()));
+    match std::fs::copy(path, &copy) {
+        Ok(_) => switchboard_log::log!("{} couldn't be read; the original is kept as {}", path.display(), copy.display()),
+        Err(e) => {
+            switchboard_log::log!("{} couldn't be read or copied: {e}", path.display());
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
 impl Settings {
     pub fn load() -> Settings {
-        std::fs::read(settings_path())
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Settings>(&b).ok())
-            .map(|s| s.sanitized())
-            .unwrap_or_default()
+        let read = files::read(&settings_path());
+        UNREAD.store(read.is_err(), Ordering::Relaxed);
+        let Ok(Some(bytes)) = read else { return Settings::default() };
+        serde_json::from_slice::<Settings>(&bytes).unwrap_or_else(|_| Settings::readable_part(&bytes)).sanitized()
+    }
+
+    fn readable_part(bytes: &[u8]) -> Settings {
+        let mut settings = Settings::default();
+        let Ok(serde_json::Value::Object(raw)) = serde_json::from_slice(bytes) else { return settings };
+        for (key, value) in raw {
+            let Ok(mut trial) = serde_json::to_value(&settings) else { continue };
+            trial[key] = value;
+            if let Ok(accepted) = serde_json::from_value(trial) {
+                settings = accepted;
+            }
+        }
+        settings
+    }
+
+    pub fn repair() {
+        let path = settings_path();
+        let Ok(Some(bytes)) = files::read(&path) else { return };
+        if serde_json::from_slice::<Settings>(&bytes).is_err() && keep_damaged(&path).is_ok() {
+            let _ = Settings::readable_part(&bytes).sanitized().save();
+        }
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        let path = settings_path();
-        std::fs::create_dir_all(path.parent().unwrap())?;
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self).unwrap())?;
-        std::fs::rename(tmp, path)
+        if UNREAD.load(Ordering::Relaxed) {
+            keep_damaged(&settings_path())?;
+            UNREAD.store(false, Ordering::Relaxed);
+        }
+        files::write(&settings_path(), &serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?)
     }
 
     pub fn sanitized(mut self) -> Settings {

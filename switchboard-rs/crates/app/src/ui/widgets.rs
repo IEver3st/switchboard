@@ -92,6 +92,7 @@ pub fn button(ui: &mut Ui, kind: Kind, glyph: Option<&str>, text: &str, enabled:
             Kind::Primary => (if hovered || pressed { ACCENT_FILL_HOVER } else { ACCENT_FILL }, Color32::WHITE),
             Kind::Secondary => (if !enabled { SURFACE_2 } else if hovered { HOVER } else { INTERACTIVE }, if enabled { TEXT } else { TEXT_MUTED }),
             Kind::Ghost => (if hovered { INTERACTIVE } else { Color32::TRANSPARENT }, if enabled { TEXT_SECONDARY } else { TEXT_MUTED }),
+            Kind::Danger if !enabled => (INTERACTIVE, TEXT_MUTED),
             Kind::Danger => (if hovered { hex_mix(DANGER, 0.85) } else { hex_mix(DANGER, 0.7) }, Color32::WHITE),
         };
         let p = ui.painter();

@@ -141,9 +141,9 @@ pub fn painter(project: Arc<Project>, segment: usize, source: (u32, u32), size: 
                     top: at[1],
                     pad: TEXT_BOX_PAD * h as f32,
                 }),
-                OverlayKind::Blur => items.push(Item::Blur { area: at, sigma: (h * 0.02) as f32 }),
+                OverlayKind::Blur => items.push(Item::Blur { area: at, sigma: (h * (ch as f64 * 0.02).max(3.0) / ch as f64) as f32 }),
                 OverlayKind::Pixelate => {
-                    let cell = h as f32 / 60.0;
+                    let cell = (h * (ch as f64 / 60.0).max(6.0) / ch as f64) as f32;
                     let cells = |v: f32| (v / cell).round().max(2.0) as u32;
                     items.push(Item::Pixelate { area: at, cells: (cells(at[2]), cells(at[3])) });
                 }

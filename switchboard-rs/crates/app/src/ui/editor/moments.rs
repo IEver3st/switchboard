@@ -42,6 +42,10 @@ impl Default for Moments {
 }
 
 impl Moments {
+    pub fn stop_search(&mut self) {
+        self.search = None;
+    }
+
     pub fn searching(&self) -> bool {
         self.search.is_some()
     }
@@ -252,13 +256,20 @@ impl App {
         self.store_moments(ed);
     }
 
-    fn cut_range(&mut self, ed: &Editor, at: i64) {
-        let Some(file) = ed.project().source_clip_id.clone() else { return };
+    fn cut_moments(&mut self, ed: &mut Editor, at: &[i64]) {
+        let sent = at.iter().take_while(|at| self.cut_range(ed, **at)).count();
+        ed.moments.outcome = Some(match sent {
+            n if n == at.len() => "Saving to your clips.".into(),
+            0 => "Switchboard isn't running in the background, so nothing was saved.".into(),
+            n => format!("Switchboard stopped running in the background. {n} of {} were sent to save.", at.len()),
+        });
+    }
+
+    fn cut_range(&mut self, ed: &Editor, at: i64) -> bool {
+        let Some(file) = ed.project().source_clip_id.clone() else { return false };
         let (from_ms, to_ms) = ed.moments.range(at, ed.duration_of_source());
         let title = Some(format!("{} \u{b7} {}", ed.moments.game, duration_label(at as f64 / 1000.0)));
-        if self.review_state.is_none() {
-            self.link.send(Request::CutClip { file, from_ms, to_ms, title });
-        }
+        self.review_state.is_some() || self.link.send(Request::CutClip { file, from_ms, to_ms, title })
     }
 
     pub(in crate::ui) fn montage_of_moments(&mut self, ed: &Editor) -> Option<Project> {
@@ -321,7 +332,7 @@ impl App {
         }
         if total == 0 {
             ui.add_space(6.0);
-            let key = self.state.as_ref().map(|s| s.settings.hotkey.clone()).unwrap_or_default();
+            let key = self.state.as_ref().map(|s| s.settings.hotkey.clone()).filter(|k| !k.is_empty()).unwrap_or_else(|| "the save shortcut".into());
             note(ui, &format!("Press {key} while you record to mark a moment as it happens."));
             return;
         }
@@ -350,10 +361,7 @@ impl App {
             let label = if picked == 1 { "Save 1 clip".to_string() } else { format!("Save {picked} clips") };
             if button(ui, Kind::Ghost, None, &label, picked > 0).on_hover_text("Saves each moment as its own clip, at full quality").clicked() {
                 let at: Vec<i64> = ed.moments.picked().map(|m| m.offset_ms).collect();
-                for at in at {
-                    self.cut_range(ed, at);
-                }
-                ed.moments.outcome = Some("Saving to your clips.".into());
+                self.cut_moments(ed, &at);
             }
         });
         let vertical = button(ui, Kind::Ghost, None, "Vertical clips\u{2026}", picked > 0 && self.vertical_work.is_none());
@@ -416,8 +424,7 @@ impl App {
                         if k == 0 {
                             remove = Some(i);
                         } else {
-                            self.cut_range(ed, m.offset_ms);
-                            ed.moments.outcome = Some("Saving to your clips.".into());
+                            self.cut_moments(ed, &[m.offset_ms]);
                         }
                     }
                 }
@@ -445,7 +452,7 @@ impl App {
         if ed.moments.session {
             ui.add_space(12.0);
             let label = "Delete session, keep moments\u{2026}";
-            if button(ui, Kind::Ghost, Some(icon::DELETE), label, picked > 0).on_hover_text("Saves the picked moments as clips, then deletes the long recording").clicked()
+            if button(ui, Kind::Ghost, Some(icon::DELETE), label, picked > 0 && !ed.working()).on_hover_text("Saves the picked moments as clips, then deletes the long recording").clicked()
                 && let Some(file) = ed.project().source_clip_id.clone()
             {
                 let at = ed.moments.picked().map(|m| m.offset_ms).collect();

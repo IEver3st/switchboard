@@ -26,7 +26,7 @@ pub enum Msg {
     RecordHotkey,
     HotkeyResult { save: Option<String>, record: Option<String> },
     SessionChanged,
-    SessionsRecovered { finished: Vec<FinishedSession>, unfinished: Vec<PathBuf> },
+    SessionsRecovered { finished: Vec<FinishedSession>, unfinished: Vec<PathBuf>, unreadable: Option<PathBuf> },
     ForegroundChanged,
     Condensed { file: String, game: Option<String>, parts: Vec<(CondensedPart, Option<String>)>, problem: Option<String> },
     CutDone { result: Result<SavedClip, String>, game: Option<String>, title: Option<String> },
@@ -57,6 +57,7 @@ const CHAT_APP_CHECK: Duration = Duration::from_secs(5);
 const START_AFTER_RESUME: Duration = Duration::from_secs(3);
 const START_IF_RESUME_MISSED: Duration = Duration::from_secs(30);
 const RECORD_APP_GONE: Duration = Duration::from_secs(12);
+const LONGEST_WAIT_FOR_SAVES: Duration = Duration::from_secs(15);
 static ONE_CUT_AT_A_TIME: Mutex<()> = Mutex::new(());
 
 const RECORD_ARG: &str = "--record";
@@ -169,6 +170,8 @@ struct Service<'a> {
     updater: crate::update::Updater,
     voice: Option<Listener>,
     voice_ready: Option<bool>,
+    start_problem: Option<String>,
+    saves: Arc<()>,
 }
 
 pub fn run(
@@ -216,6 +219,8 @@ pub fn run(
         auto: None,
         voice: None,
         voice_ready: None,
+        start_problem: None,
+        saves: Arc::new(()),
     };
     s.updater.set_automatic(s.settings.auto_update);
     s.ensure_ffmpeg();
@@ -308,12 +313,15 @@ impl Service<'_> {
                 self.broadcast_state();
             }
             Msg::SessionChanged => self.take_session_ends(),
-            Msg::SessionsRecovered { finished, unfinished } => {
+            Msg::SessionsRecovered { finished, unfinished, unreadable } => {
                 let live = self.recording_now().then(|| self.settings.clips_dir());
                 save_session_folders(unfinished.iter().cloned().chain(live).collect());
                 if let Some(dir) = unfinished.first() {
                     let text = format!("It's kept in {}. Switchboard tries again the next time it starts.", dir.display());
                     self.main.toast(false, "Couldn't recover a session".into(), text);
+                }
+                if let Some(dir) = unreadable {
+                    self.main.toast(false, "A session was too damaged to recover".into(), format!("What was recorded is kept in {}.", dir.display()));
                 }
                 for s in &finished {
                     self.main.toast(true, format!("Session recovered \u{b7} {}", seconds_label(s.clip.seconds)), file_name(&s.clip.path));
@@ -436,7 +444,9 @@ impl Service<'_> {
                     self.broadcast_state();
                 }
                 Request::SetSession { enabled } => {
-                    if enabled != self.recording_now() {
+                    if let Some(s) = self.session.as_mut().filter(|s| s.finishing) {
+                        s.again = enabled;
+                    } else if enabled != self.recording_now() {
                         self.toggle_session();
                     } else {
                         self.sync_tray();
@@ -460,8 +470,9 @@ impl Service<'_> {
                     if self.in_library(&file) {
                         let game = self.index.get(&file).and_then(|m| m.game.clone());
                         let dir = self.settings.clips_dir();
-                        let tx = self.tx.clone();
+                        let (tx, save) = (self.tx.clone(), self.saves.clone());
                         std::thread::spawn(move || {
+                            let _save = save;
                             let _turn = ONE_CUT_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
                             let source = dir.join(&file);
                             let name = game.clone().unwrap_or_else(|| crate::ui::library::game_of(&source));
@@ -473,8 +484,9 @@ impl Service<'_> {
                 Request::CondenseSession { file, parts } => {
                     if self.in_library(&file) {
                         let game = self.index.get(&file).and_then(|m| m.game.clone());
-                        let (dir, tx) = (self.settings.clips_dir(), self.tx.clone());
+                        let (dir, tx, save) = (self.settings.clips_dir(), self.tx.clone(), self.saves.clone());
                         std::thread::spawn(move || {
+                            let _save = save;
                             let _turn = ONE_CUT_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
                             let name = game.clone().unwrap_or_else(|| crate::ui::library::game_of(&dir.join(&file)));
                             let (parts, problem) = condense(&dir, &file, &name, parts);
@@ -523,7 +535,10 @@ impl Service<'_> {
                     if let Some(a) = &mut self.auto {
                         match a.setup(&id) {
                             Ok(()) => self.main.toast(true, "Auto Capture is set up".into(), "Restart the game to start sending events.".into()),
-                            Err(e) => self.main.toast(false, "Couldn't set up Auto Capture".into(), e),
+                            Err(e) => {
+                                self.broadcast(Event::ClipFailed { message: format!("Couldn't set up Auto Capture: {e}") });
+                                self.main.toast(false, "Couldn't set up Auto Capture".into(), e);
+                            }
                         }
                     }
                     self.broadcast_state();
@@ -535,6 +550,7 @@ impl Service<'_> {
                 Request::InstallUpdate => {
                     if let Some((_, staged)) = crate::update::staged() {
                         crate::ffmpeg_setup::cancel();
+                        self.wait_for_saves();
                         let recording = self.recording_now();
                         self.finish_session();
                         self.stop_engine();
@@ -570,6 +586,7 @@ impl Service<'_> {
                 Request::OpenUi => self.open_ui(),
                 Request::Quit => {
                     crate::ffmpeg_setup::cancel();
+                    self.wait_for_saves();
                     self.finish_session();
                     self.stop_engine();
                     if let Some(mut a) = self.auto.take() {
@@ -597,6 +614,7 @@ impl Service<'_> {
         }
         self.check_record_app();
         self.check_session_engine();
+        self.follow_apps();
         if let Some(engine) = &self.engine {
             if let Some(err) = engine_trouble(engine) {
                 switchboard_log::log!("replay failed: {err}");
@@ -607,17 +625,6 @@ impl Service<'_> {
                 }
                 self.record_failure(err);
                 self.sync_tray();
-            } else {
-                let check_chat = Instant::now() >= self.chat_check_at;
-                if check_chat {
-                    self.chat_check_at = Instant::now() + CHAT_APP_CHECK;
-                }
-                for e in [Some(engine), self.session_engine.as_ref()].into_iter().flatten() {
-                    e.follow_app();
-                    if check_chat {
-                        e.follow_chat_app();
-                    }
-                }
             }
         } else if let Some(at) = self.recover_at
             && Instant::now() >= at
@@ -650,6 +657,26 @@ impl Service<'_> {
         true
     }
 
+    fn follow_apps(&mut self) {
+        let check_chat = Instant::now() >= self.chat_check_at;
+        if check_chat {
+            self.chat_check_at = Instant::now() + CHAT_APP_CHECK;
+        }
+        for e in [&self.engine, &self.session_engine].into_iter().flatten() {
+            e.follow_app();
+            if check_chat {
+                e.follow_chat_app();
+            }
+        }
+    }
+
+    fn wait_for_saves(&self) {
+        let deadline = Instant::now() + LONGEST_WAIT_FOR_SAVES;
+        while Arc::strong_count(&self.saves) > 1 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     fn record_failure(&mut self, err: String) {
         if needs_process_recovery(&err) {
             self.retry_at = None;
@@ -668,7 +695,8 @@ impl Service<'_> {
         }
         self.recover_at = None;
         let delay = if is_device_lost(&err) { RETRY_AFTER_DEVICE_LOST } else { RETRY_AFTER };
-        self.replay = ReplayState::Failed { message: err, needs_restart: false, restarting: false };
+        let message = if is_driver_missing(&err) { "The graphics driver isn't available. That's normal while it updates".into() } else { err };
+        self.replay = ReplayState::Failed { message, needs_restart: false, restarting: false };
         self.retry_at = Some(Instant::now() + delay);
     }
 
@@ -746,7 +774,9 @@ impl Service<'_> {
     }
 
     fn start_main_engine(&mut self) {
-        self.replay = ReplayState::Starting;
+        if self.start_problem.is_none() {
+            self.replay = ReplayState::Starting;
+        }
         self.refresh_displays();
         self.broadcast_state();
         let config = if self.settings.replay_enabled { self.settings.engine_config() } else { self.settings.session_config() };
@@ -754,6 +784,7 @@ impl Service<'_> {
             Ok(engine) => {
                 self.engine = Some(Arc::new(engine));
                 self.replay = ReplayState::Running;
+                self.start_problem = None;
                 self.retry_at = None;
                 self.recover_at = None;
                 if let Some(a) = &mut self.auto {
@@ -766,7 +797,10 @@ impl Service<'_> {
             }
             Err(e) => {
                 let msg = format!("{e:#}");
-                switchboard_log::log!("replay couldn't start: {msg}");
+                if self.start_problem.as_ref() != Some(&msg) {
+                    switchboard_log::log!("replay couldn't start: {msg}");
+                }
+                self.start_problem = Some(msg.clone());
                 self.record_failure(msg);
             }
         }
@@ -853,8 +887,9 @@ impl Service<'_> {
         let dir = self.settings.clips_dir();
         let name = self.settings.capture_app.as_ref().map_or_else(foreground_app_name, |a| a.name.clone());
         self.saving_game = Some(name.clone());
-        let tx = self.tx.clone();
+        let (tx, save) = (self.tx.clone(), self.saves.clone());
         std::thread::spawn(move || {
+            let _save = save;
             let result = guarded(|| {
                 let result = engine.save(seconds, &dir, &name).map_err(|e| format!("{e:#}"));
                 if let Ok(clip) = &result {
@@ -876,6 +911,7 @@ impl Service<'_> {
     fn release_capture(&mut self) {
         if !self.capture_wanted() {
             self.stop_engine();
+            self.start_problem = None;
             self.replay = ReplayState::Off;
         }
     }
@@ -971,10 +1007,10 @@ impl Service<'_> {
             .index
             .clips
             .iter()
-            .filter(|(_, m)| m.session)
+            .filter(|(file, m)| m.session && self.in_library(file))
             .filter_map(|(file, m)| {
                 let info = std::fs::metadata(dir.join(file)).ok()?;
-                let keep = m.favorite || used.contains(file) || dir.join(file) == newest;
+                let keep = m.favorite || used.contains(file) || same_file(&dir.join(file), newest);
                 Some((info.modified().ok()?, info.len(), file.clone(), keep))
             })
             .collect();
@@ -1137,15 +1173,19 @@ impl Service<'_> {
             let mut folders = session_folders();
             folders.insert(dir);
             let (mut finished, mut unfinished) = (Vec::new(), Vec::new());
+            let mut unreadable = None;
             for folder in folders {
-                session::sweep_cuts(&folder);
+                session::sweep_unfinished_clips(&folder);
                 let recovered = session::recover(&folder);
                 finished.extend(recovered.finished);
+                if recovered.unreadable > 0 {
+                    unreadable = Some(folder.clone());
+                }
                 if recovered.failed > 0 {
                     unfinished.push(folder);
                 }
             }
-            let _ = tx.send(Msg::SessionsRecovered { finished, unfinished });
+            let _ = tx.send(Msg::SessionsRecovered { finished, unfinished, unreadable });
         });
     }
 
@@ -1255,6 +1295,10 @@ impl Service<'_> {
         let apps_changed = new.record_apps != self.settings.record_apps;
         let hotkey_changed = new.hotkey != self.settings.hotkey || new.record_hotkey != self.settings.record_hotkey;
         let moved = new.clips_dir() != self.settings.clips_dir();
+        let moved_session = (moved && self.recording_now()).then(|| self.auto_record.take().map(|a| a.key));
+        if moved_session.is_some() {
+            self.finish_session();
+        }
         let autostart_changed = new.start_with_windows != self.settings.start_with_windows;
         let guide_changed =
             new.vertical_guide != self.settings.vertical_guide || new.display_index != self.settings.display_index;
@@ -1272,9 +1316,11 @@ impl Service<'_> {
         if hotkey_changed {
             self.main.set_shortcuts(Shortcuts::of(&self.settings));
         }
-        if moved && self.recording_now() {
-            self.finish_session();
-            self.start_session(false);
+        if let Some(app) = moved_session {
+            self.start_session_for(app.as_deref(), false);
+            if self.recording_now() {
+                *self.auto_record = app.map(AutoRecord::new);
+            }
         }
         if self.capture_wanted() && switchboard_capture::encoder_abandoned() && !self.saving && self.restart_service(false) {
             return false;
@@ -1535,9 +1581,19 @@ fn engine_trouble(e: &Arc<Engine>) -> Option<String> {
     e.status().video_error.or_else(stalled)
 }
 
+fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+}
+
+fn is_driver_missing(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("0x887a0004") || lower.contains("0x887a0022")
+}
+
 fn is_device_lost(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
-    lower.contains("0x887a0005")
+    is_driver_missing(err)
+        || lower.contains("0x887a0005")
         || lower.contains("0x887a0006")
         || lower.contains("0x887a0007")
         || lower.contains("0x887a0020")
@@ -1586,7 +1642,7 @@ fn session_folders() -> BTreeSet<PathBuf> {
 }
 
 fn save_session_folders(folders: BTreeSet<PathBuf>) {
-    let result = serde_json::to_vec(&folders).map_err(std::io::Error::other).and_then(|b| std::fs::write(session_folders_path(), b));
+    let result = serde_json::to_vec(&folders).map_err(std::io::Error::other).and_then(|b| switchboard_project::files::write(&session_folders_path(), &b));
     if let Err(e) = result {
         switchboard_log::log!("couldn't remember the session folders: {e}");
     }

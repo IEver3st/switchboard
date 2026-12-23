@@ -1,13 +1,12 @@
 //! Drafts and imported music, persisted as one manifest written atomically.
 //! Unkept drafts expire `DRAFT_RETENTION_MS` after their last save.
 
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::{AudioAsset, DRAFT_RETENTION_MS, Project};
+use crate::{AudioAsset, DRAFT_RETENTION_MS, Project, files};
 
 const MAX_DRAFTS: usize = 500;
 
@@ -24,36 +23,59 @@ struct Manifest {
 pub struct Store {
     dir: PathBuf,
     manifest: Manifest,
+    unread: bool,
 }
 
-pub fn clips_in_use(dir: &Path) -> Result<BTreeSet<String>> {
-    let bytes = match std::fs::read(dir.join("manifest.json")) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
+const SET_ASIDE: &str = "manifest.invalid-";
+
+pub struct ClipsInUse(Vec<String>);
+
+impl ClipsInUse {
+    pub fn contains(&self, file: &str) -> bool {
+        let file = file.to_lowercase();
+        self.0.iter().any(|manifest| manifest.contains(&file))
+    }
+}
+
+pub fn clips_in_use(dir: &Path) -> Result<ClipsInUse> {
+    let mut manifests = Vec::new();
+    if let Some(bytes) = files::read(&dir.join("manifest.json"))? {
+        let manifest: Manifest = serde_json::from_slice(&bytes)?;
+        manifests.push(serde_json::to_string(&manifest.drafts)?.to_lowercase());
+    }
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(ClipsInUse(manifests)),
         Err(e) => return Err(e.into()),
     };
-    let manifest: Manifest = serde_json::from_slice(&bytes)?;
-    Ok(manifest.drafts.into_iter().flat_map(|p| p.source_clip_id.into_iter().chain(p.segments.into_iter().map(|s| s.clip_id))).collect())
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().starts_with(SET_ASIDE)
+            && let Some(bytes) = files::read(&entry.path())?
+        {
+            manifests.push(String::from_utf8_lossy(&bytes).to_lowercase());
+        }
+    }
+    Ok(ClipsInUse(manifests))
+}
+
+fn load(dir: &Path) -> std::io::Result<Manifest> {
+    let path = dir.join("manifest.json");
+    let Some(bytes) = files::read(&path)? else { return Ok(Manifest::default()) };
+    match serde_json::from_slice::<Manifest>(&bytes) {
+        Ok(mut m) => {
+            m.drafts = m.drafts.into_iter().map(Project::sanitized).collect();
+            Ok(m)
+        }
+        Err(_) => std::fs::rename(&path, dir.join(format!("{SET_ASIDE}{}.json", crate::now_ms()))).map(|()| Manifest::default()),
+    }
 }
 
 impl Store {
     /// Opens `dir/manifest.json`. A corrupt manifest is set aside, not lost.
     pub fn open(dir: &Path) -> Store {
-        let path = dir.join("manifest.json");
-        let manifest = match std::fs::read(&path) {
-            Ok(bytes) => match serde_json::from_slice::<Manifest>(&bytes) {
-                Ok(mut m) => {
-                    m.drafts = m.drafts.into_iter().map(Project::sanitized).collect();
-                    m
-                }
-                Err(_) => {
-                    let _ = std::fs::rename(&path, dir.join(format!("manifest.invalid-{}.json", crate::now_ms())));
-                    Manifest::default()
-                }
-            },
-            Err(_) => Manifest::default(),
-        };
-        Store { dir: dir.to_path_buf(), manifest }
+        let loaded = load(dir);
+        Store { dir: dir.to_path_buf(), unread: loaded.is_err(), manifest: loaded.unwrap_or_default() }
     }
 
     pub fn audio_dir(&self) -> PathBuf {
@@ -85,7 +107,8 @@ impl Store {
         if self.manifest.drafts.len() > MAX_DRAFTS {
             // Drop the oldest unkept drafts first.
             self.manifest.drafts.sort_by_key(|d| (d.is_kept(), d.updated_at));
-            let excess = self.manifest.drafts.len() - MAX_DRAFTS;
+            let unkept = self.manifest.drafts.iter().filter(|d| !d.is_kept()).count();
+            let excess = (self.manifest.drafts.len() - MAX_DRAFTS).min(unkept.saturating_sub(1));
             self.manifest.drafts.drain(..excess);
         }
         self.flush()
@@ -102,15 +125,21 @@ impl Store {
         self.flush()
     }
 
-    fn flush(&self) -> Result<()> {
-        std::fs::create_dir_all(&self.dir)?;
-        let path = self.dir.join("manifest.json");
-        let tmp = self.dir.join("manifest.json.tmp");
+    fn flush(&mut self) -> Result<()> {
+        if self.unread {
+            let Manifest { assets, drafts, .. } = load(&self.dir).context("your projects file is in use by another app")?;
+            let new = |id: &str, ids: &[String]| !ids.iter().any(|i| i == id);
+            let (known_assets, known): (Vec<_>, Vec<_>) = (
+                self.manifest.assets.iter().map(|a| a.id.clone()).collect(),
+                self.manifest.drafts.iter().map(|d| d.id.clone()).collect(),
+            );
+            self.manifest.assets.extend(assets.into_iter().filter(|a| new(&a.id, &known_assets)));
+            self.manifest.drafts.extend(drafts.into_iter().filter(|d| new(&d.id, &known)));
+            self.unread = false;
+        }
         let mut m = self.manifest.clone();
         m.schema_version = 1;
-        std::fs::write(&tmp, serde_json::to_vec(&m)?)?;
-        std::fs::rename(tmp, path)?;
-        Ok(())
+        Ok(files::write(&self.dir.join("manifest.json"), &serde_json::to_vec(&m)?)?)
     }
 }
 

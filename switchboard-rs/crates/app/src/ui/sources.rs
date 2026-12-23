@@ -27,10 +27,14 @@ impl Apps {
 }
 
 pub(super) fn short(name: &str) -> String {
-    if name.chars().count() <= NAME_MAX {
+    short_to(name, NAME_MAX)
+}
+
+pub(super) fn short_to(name: &str, most: usize) -> String {
+    if name.chars().count() <= most {
         return name.to_string();
     }
-    let cut: String = name.chars().take(NAME_MAX - 1).collect();
+    let cut: String = name.chars().take(most - 1).collect();
     format!("{}\u{2026}", cut.trim_end())
 }
 

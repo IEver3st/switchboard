@@ -8,7 +8,9 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::settings::data_dir;
+use switchboard_project::files;
+
+use crate::settings::{data_dir, keep_damaged};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -49,6 +51,8 @@ pub struct ClipMeta {
 pub struct LibraryIndex {
     #[serde(default)]
     pub clips: BTreeMap<String, ClipMeta>,
+    #[serde(skip)]
+    unread: bool,
 }
 
 pub fn index_path() -> PathBuf {
@@ -57,15 +61,38 @@ pub fn index_path() -> PathBuf {
 
 impl LibraryIndex {
     pub fn load() -> LibraryIndex {
-        std::fs::read(index_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+        let read = files::read(&index_path());
+        let unread = read.is_err();
+        let Ok(Some(bytes)) = read else { return LibraryIndex { unread, ..Default::default() } };
+        serde_json::from_slice(&bytes).unwrap_or_else(|_| LibraryIndex::readable_part(&bytes))
     }
 
-    pub fn save(&self) -> std::io::Result<()> {
+    fn readable_part(bytes: &[u8]) -> LibraryIndex {
+        let Ok(mut raw) = serde_json::from_slice::<serde_json::Value>(bytes) else { return LibraryIndex::default() };
+        let Some(clips) = raw.get_mut("clips").and_then(|c| c.as_object_mut()).map(std::mem::take) else { return LibraryIndex::default() };
+        LibraryIndex { clips: clips.into_iter().filter_map(|(file, meta)| Some((file, serde_json::from_value(meta).ok()?))).collect(), unread: false }
+    }
+
+    pub fn repair() {
         let path = index_path();
-        std::fs::create_dir_all(path.parent().unwrap())?;
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec(self).map_err(std::io::Error::other)?)?;
-        std::fs::rename(tmp, path)
+        let Ok(Some(bytes)) = files::read(&path) else { return };
+        if serde_json::from_slice::<LibraryIndex>(&bytes).is_err() && keep_damaged(&path).is_ok() {
+            let _ = LibraryIndex::readable_part(&bytes).save();
+        }
+    }
+
+    pub fn save(&mut self) -> std::io::Result<()> {
+        if self.unread {
+            let known = LibraryIndex::load();
+            if known.unread {
+                return Err(std::io::Error::other("the clip index is in use by another app"));
+            }
+            for (file, meta) in known.clips {
+                self.clips.entry(file).or_insert(meta);
+            }
+            self.unread = false;
+        }
+        files::write(&index_path(), &serde_json::to_vec(self).map_err(std::io::Error::other)?)
     }
 
     pub fn get(&self, file: &str) -> Option<&ClipMeta> {

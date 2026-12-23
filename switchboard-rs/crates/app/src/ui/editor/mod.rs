@@ -61,6 +61,9 @@ pub struct Editor {
     pub save: SaveState,
     pub name_edit: Option<String>,
     pub confirm_discard: bool,
+    pub confirm_leave: bool,
+    pub discarded: bool,
+    pub typing: bool,
     pub fullscreen: bool,
     pub selected_track: usize,
     pub selected_overlay: Option<String>,
@@ -69,6 +72,7 @@ pub struct Editor {
     /// While trimming: grabbed edge x minus the press x, and the playhead
     /// position edges snap to.
     pub grab_dx: f32,
+    pub trim_from: Option<(switchboard_project::Segment, f64)>,
     pub snap_at: f64,
     /// Library thumbnails and titles for the clips in the project (set each frame).
     pub thumbs: HashMap<String, egui::TextureId>,
@@ -97,12 +101,16 @@ impl Editor {
             save: SaveState::Saved,
             name_edit: None,
             confirm_discard: false,
+            confirm_leave: false,
+            discarded: false,
+            typing: false,
             fullscreen: false,
             selected_track: 0,
             selected_overlay: None,
             preview: Default::default(),
             drag: None,
             grab_dx: 0.0,
+            trim_from: None,
             snap_at: 0.0,
             thumbs: HashMap::new(),
             clip_titles: HashMap::new(),
@@ -211,7 +219,9 @@ impl App {
     pub(super) fn close_editor(&mut self) {
         if let Some(e) = &mut self.editor {
             e.playback.pause();
-            let _ = self.store.save(e.state.project.clone(), now_ms());
+            if !e.discarded {
+                let _ = self.store.save(e.state.project.clone(), now_ms());
+            }
         }
         self.editor = None;
         self.page = Page::Clips;
@@ -244,7 +254,7 @@ impl App {
 
         if !ed.fullscreen {
             Frame::new().inner_margin(Margin { left: 16, right: 16, top: 4, bottom: 6 }).show(ui, |ui| {
-                close = self.editor_header(ui, &mut ed);
+                close |= self.editor_header(ui, &mut ed);
             });
         }
         let inspector_w = if ed.inspector && !ed.fullscreen { 320.0 } else { 0.0 };
@@ -295,7 +305,12 @@ impl App {
         self.discard_dialog(&ctx, &mut ed, &mut close);
         self.add_clips_dialog(&ctx, &mut ed);
         self.vertical_dialog(&ctx, &mut ed);
+        self.leave_dialog(&ctx, &mut ed, &mut close);
+        let stay = ed.confirm_leave;
         self.editor = Some(ed);
+        if stay {
+            return;
+        }
         if let Some(next) = self.open_next.take() {
             self.close_editor();
             self.open_project(next);
@@ -377,11 +392,14 @@ impl App {
                 match &mut ed.name_edit {
                     Some(text) => {
                         let r = ui.add(egui::TextEdit::singleline(text).font(font_strong(15.0)).desired_width(w.min(360.0)).char_limit(120));
-                        r.request_focus();
                         if r.lost_focus() {
                             let t = text.clone();
-                            ed.state.set_name(&t);
+                            if !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                ed.state.set_name(&t);
+                            }
                             ed.name_edit = None;
+                        } else if !r.has_focus() {
+                            r.request_focus();
                         }
                     }
                     None => {
@@ -404,7 +422,9 @@ impl App {
     }
 
     fn editor_keys(&mut self, ctx: &egui::Context, ed: &mut Editor) {
-        if ctx.egui_wants_keyboard_input() || self.share.is_some() || self.vertical.is_some() || ed.confirm_discard {
+        let typed = std::mem::replace(&mut ed.typing, ctx.text_edit_focused());
+        let asking = ed.adding.is_some() || ed.confirm_discard || ed.confirm_leave || self.dialog_open();
+        if typed || asking || ctx.egui_wants_keyboard_input() || egui::Popup::is_any_open(ctx) {
             return;
         }
         let fps = ed.selected_info().map(|i| i.fps).filter(|f| *f > 0.0).unwrap_or(60.0);
@@ -640,41 +660,90 @@ impl App {
         if !ed.confirm_discard {
             return;
         }
-        let kept = ed.state.project.is_kept();
-        let modal = egui::Modal::new(egui::Id::new("discard-draft"))
-            .frame(
-                Frame::new()
-                    .fill(SURFACE_1)
-                    .corner_radius(CornerRadius::same(R_OVERLAY))
-                    .inner_margin(Margin::same(20))
-                    .shadow(ctx.global_style().visuals.popup_shadow),
-            )
-            .show(ctx, |ui| {
-                ui.set_width(380.0);
-                let title = if kept { "Discard this kept project?" } else { "Discard this draft?" };
-                ui.label(RichText::new(title).font(font_strong(15.0)).color(TEXT));
-                ui.label(RichText::new("Your edits can't be recovered. The original clip isn't affected.").font(font(12.5)).color(TEXT_DESCRIPTION));
-                ui.add_space(14.0);
-                ui.horizontal(|ui| {
-                    if button(ui, Kind::Danger, Some(icon::DELETE), "Discard", true).clicked() {
-                        ed.playback.pause();
-                        let _ = self.store.delete(&ed.state.project.id);
-                        ed.confirm_discard = false;
-                        *close = true;
-                    }
-                    let cancel = button(ui, Kind::Secondary, None, "Cancel", true);
-                    if cancel.clicked() {
-                        ed.confirm_discard = false;
-                    }
-                    if ui.memory(|m| m.focused().is_none()) {
-                        cancel.request_focus();
-                    }
-                });
-            });
-        if modal.should_close() {
-            ed.confirm_discard = false;
+        let title = if ed.state.project.is_kept() { "Discard this kept project?" } else { "Discard this draft?" };
+        let Some(discard) = confirm(ctx, "discard-draft", title, DISCARD_NOTE, "Discard", "Cancel") else { return };
+        ed.confirm_discard = false;
+        if !discard {
+            return;
+        }
+        match self.store.delete(&ed.state.project.id) {
+            Ok(()) => {
+                ed.discarded = true;
+                *close = true;
+            }
+            Err(e) => self.tell(false, format!("The project couldn't be discarded: {e:#}")),
         }
     }
+
+    pub(super) fn discard_kept_dialog(&mut self, ctx: &egui::Context) {
+        let Some(p) = &self.confirm_discard else { return };
+        let title = format!("Discard \u{201c}{}\u{201d}?", super::sources::short(&p.name));
+        let Some(discard) = confirm(ctx, "discard-kept", &title, DISCARD_NOTE, "Discard", "Cancel") else { return };
+        let Some(p) = self.confirm_discard.take().filter(|_| discard) else { return };
+        if let Err(e) = self.store.delete(&p.id) {
+            self.tell(false, format!("The project couldn't be discarded: {e:#}"));
+        }
+    }
+
+    fn leave_dialog(&mut self, ctx: &egui::Context, ed: &mut Editor, close: &mut bool) {
+        if !ed.working() || ed.discarded {
+            ed.confirm_leave = false;
+            return;
+        }
+        if *close || self.open_next.is_some() {
+            *close = false;
+            ed.confirm_leave = true;
+        }
+        if !ed.confirm_leave {
+            return;
+        }
+        let (title, note) = if ed.captioning() {
+            ("Stop adding captions?", "Leaving now stops them, and none are added.")
+        } else {
+            ("Stop finding moments?", "Leaving now stops the search, and nothing it found is kept.")
+        };
+        let Some(leave) = confirm(ctx, "leave-editor", title, note, "Stop and leave", "Stay") else { return };
+        ed.confirm_leave = false;
+        if leave {
+            ed.stop_work();
+            *close = true;
+        } else {
+            self.open_next = None;
+        }
+    }
+}
+
+const DISCARD_NOTE: &str = "Your edits can't be recovered. The original clips aren't affected.";
+
+fn confirm(ctx: &egui::Context, id: &str, title: &str, note: &str, yes: &str, no: &str) -> Option<bool> {
+    let mut answer = None;
+    let modal = egui::Modal::new(egui::Id::new(id))
+        .frame(
+            Frame::new()
+                .fill(SURFACE_1)
+                .corner_radius(CornerRadius::same(R_OVERLAY))
+                .inner_margin(Margin::same(20))
+                .shadow(ctx.global_style().visuals.popup_shadow),
+        )
+        .show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.label(RichText::new(title).font(font_strong(15.0)).color(TEXT));
+            ui.label(RichText::new(note).font(font(12.5)).color(TEXT_DESCRIPTION));
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                if button(ui, Kind::Danger, None, yes, true).clicked() {
+                    answer = Some(true);
+                }
+                let stay = button(ui, Kind::Secondary, None, no, true);
+                if stay.clicked() {
+                    answer = Some(false);
+                }
+                if ui.memory(|m| m.focused().is_none()) {
+                    stay.request_focus();
+                }
+            });
+        });
+    answer.or(modal.should_close().then_some(false))
 }
 
 /// Undo/redo and segment tools, play controls and time, preview volume and zoom.

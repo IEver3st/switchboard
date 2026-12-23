@@ -106,7 +106,7 @@ impl App {
             ui.label(RichText::new("Add a song or sound under the whole montage.").font(font(12.5)).color(TEXT_DESCRIPTION));
             ui.add_space(8.0);
             if button(ui, Kind::Secondary, Some(icon::MUSIC), "Import music\u{2026}", true).clicked()
-                && let Some(m) = self.import_music()
+                && let Some(m) = self.pick_music()
             {
                 ed.state.change("music", |p| p.music = Some(m));
                 ed.after_edit();
@@ -182,7 +182,7 @@ impl App {
         ui.add_space(12.0);
         ui.horizontal(|ui| {
             if button(ui, Kind::Ghost, None, "Replace\u{2026}", true).clicked()
-                && let Some(new) = self.import_music()
+                && let Some(new) = self.pick_music()
             {
                 m = Music { id: m.id.clone(), ..new };
             }
@@ -196,31 +196,33 @@ impl App {
         }
     }
 
-    /// Picks an audio file, copies it into the project store, and probes it.
-    fn import_music(&mut self) -> Option<Music> {
+    fn pick_music(&mut self) -> Option<Music> {
         let path = pick_audio_file()?;
-        let (_, ffprobe) = switchboard_export::locate_ffmpeg()?;
-        let (duration_ms, codec) = switchboard_export::probe_audio(&ffprobe, &path).ok()?;
-        if duration_ms <= 100 {
-            return None;
-        }
+        self.import_music(&path).map_err(|e| self.tell(false, format!("The music wasn't added: {e:#}"))).ok()
+    }
+
+    /// Copies an audio file into the project store and probes it.
+    fn import_music(&mut self, path: &std::path::Path) -> anyhow::Result<Music> {
+        let (_, ffprobe) = switchboard_export::locate_ffmpeg().ok_or_else(|| anyhow::anyhow!("FFmpeg isn't on this PC yet. Share a clip once to download it"))?;
+        let (duration_ms, codec) = switchboard_export::probe_audio(&ffprobe, path)?;
+        anyhow::ensure!(duration_ms > 100, "that file has no sound");
         let id = uuid();
         let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_else(|| "audio".into());
         let dir = crate::settings::data_dir().join("projects").join("audio");
-        std::fs::create_dir_all(&dir).ok()?;
-        std::fs::copy(&path, dir.join(format!("{id}.{ext}"))).ok()?;
+        std::fs::create_dir_all(&dir)?;
+        std::fs::copy(path, dir.join(format!("{id}.{ext}")))?;
         let name = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Music".into());
         let asset = AudioAsset {
             id,
             name: name.chars().take(160).collect(),
             original_name: path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
             duration_ms,
-            file_size: std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0),
+            file_size: std::fs::metadata(path).map(|m| m.len()).unwrap_or(0),
             codec,
             created_at: now_ms(),
         };
-        let _ = self.store.add_asset(asset.clone());
-        Some(Music::new(asset))
+        self.store.add_asset(asset.clone())?;
+        Ok(Music::new(asset))
     }
 }
 
@@ -229,6 +231,9 @@ fn audio_tab(ui: &mut Ui, ed: &mut Editor) {
     let Some(seg) = ed.project().segments.get(i).cloned() else { return };
     let tracks = ed.infos.get(&seg.clip_id).map(|x| x.tracks.clone()).unwrap_or_default();
     let faders = !ed.project().is_clip_edit() || !ed.show_audio;
+    if !tracks.is_empty() {
+        ed.selected_track = ed.selected_track.min(tracks.len() - 1);
+    }
     heading(ui, "Source channels", &if tracks.len() == 1 { "1 track".to_string() } else { format!("{} tracks", tracks.len()) });
     if !faders {
         note(ui, "Set channel levels in the timeline below. Pick one here to trim it.");
@@ -245,7 +250,9 @@ fn audio_tab(ui: &mut Ui, ed: &mut Editor) {
             p.rect_filled(row, CornerRadius::same(R_CONTROL), INTERACTIVE);
         }
         p.circle_filled(row.left_center() + vec2(12.0, 0.0), 4.0, color);
-        p.text(row.left_center() + vec2(24.0, 0.0), egui::Align2::LEFT_CENTER, &name, font(12.5), TEXT);
+        let shown = super::super::grid::elided(ui, &name, font(12.5), TEXT, row.width() - 24.0 - 68.0);
+        p.galley(row.left_center() + vec2(24.0, -shown.size().y / 2.0), shown.clone(), TEXT);
+        let resp = if shown.elided { resp.on_hover_text(&name) } else { resp };
         p.text(row.right_center() - vec2(30.0, 0.0), egui::Align2::RIGHT_CENTER, format!("{pct}%"), font(11.5), TEXT_DESCRIPTION);
         let mute_r = egui::Rect::from_center_size(row.right_center() - vec2(12.0, 0.0), vec2(22.0, 22.0));
         let mute = ui.interact(mute_r, ui.id().with(("mute", t)), Sense::click());
@@ -278,7 +285,7 @@ fn audio_tab(ui: &mut Ui, ed: &mut Editor) {
     if let Some(tr) = tracks.get(ed.selected_track) {
         let t = ed.selected_track;
         let name = role_label(tr.role, &tr.title, t);
-        heading(ui, &format!("{name} trim"), "");
+        heading(ui, &format!("{} trim", super::super::sources::short_to(&name, 28)), "");
         let trim = seg.track_trim(t).unwrap_or(TrackTrim { start_ms: 0, end_ms: seg.source_duration_ms });
         if let Some(w) = ed.waveforms.get(&seg.clip_id).and_then(|w| w.get(t)).cloned() {
             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());

@@ -41,15 +41,19 @@ pub(super) fn meta_line(c: &Clip, today: i32, grouped: bool) -> String {
             1 => "Session \u{b7} 1 moment".into(),
             n => format!("Session \u{b7} {n} moments"),
         },
-        (CaptureSource::Auto, Some(e)) => format!("{} \u{b7} Auto capture", sentence_case(&e.replace('-', " "))),
+        (CaptureSource::Auto, Some(e)) => format!("{} \u{b7} Auto capture", sentence_case(&event_words(e))),
         (CaptureSource::Auto, None) => "Auto capture".into(),
         (CaptureSource::Manual, _) => "Manual capture".into(),
     };
-    if c.title.contains(&c.game) {
+    if !c.game.is_empty() && c.title.strip_prefix("SB ").unwrap_or(&c.title).starts_with(&c.game) {
         return how;
     }
     let when = if grouped { clock_time(c.local) } else { short_when(c, today) };
     format!("{} \u{b7} {when} \u{b7} {how}", c.game)
+}
+
+pub(super) fn event_words(event: &str) -> String {
+    event.replace(['-', '_'], " ")
 }
 
 fn sentence_case(s: &str) -> String {
@@ -391,7 +395,7 @@ impl App {
                 let searching = !self.lib.query().is_empty();
                 let filtering = self.lib.filters().active_count() > 0;
                 let what = if searching {
-                    format!("No clips match \u{201c}{}\u{201d}", self.lib.query())
+                    format!("No clips match \u{201c}{}\u{201d}", super::sources::short_to(self.lib.query(), 60))
                 } else {
                     "No clips match these filters".to_string()
                 };
@@ -422,6 +426,19 @@ impl App {
                         keycaps(ui, &s.settings.hotkey, false);
                         ui.label(RichText::new(tail).font(font(13.0)).color(TEXT_DESCRIPTION));
                     });
+                }
+                Some(s) if s.replay != ReplayState::Off => {
+                    let text = match s.replay {
+                        ReplayState::Starting => "Instant Replay is starting.",
+                        _ => "Instant Replay stopped, so nothing is being recorded.",
+                    };
+                    ui.label(RichText::new(text).font(font(13.0)).color(TEXT_DESCRIPTION));
+                    if matches!(s.replay, ReplayState::Failed { .. }) {
+                        ui.add_space(10.0);
+                        if button(ui, Kind::Secondary, None, "See what happened", true).clicked() {
+                            self.popover = true;
+                        }
+                    }
                 }
                 Some(_) => {
                     ui.label(

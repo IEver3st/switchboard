@@ -7,6 +7,7 @@
 
 use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use switchboard_media::TrackRole;
+use switchboard_project::{Segment, edited_time_at, speed_at};
 
 use super::Editor;
 use crate::ui::grid::elided;
@@ -81,6 +82,19 @@ fn source_view(ed: &Editor) -> bool {
 }
 
 impl Editor {
+    fn source_under(&self, segment: &Segment, start: f64, t: f64) -> f64 {
+        let (s, start) = self.trim_from.as_ref().map_or((segment, start), |(s, at)| (s, *at));
+        let (from, to) = (s.trim_start_ms as f64, s.trim_end_ms as f64);
+        let (out, length) = (t - start, s.duration_ms() as f64);
+        if out < 0.0 {
+            from + out * speed_at(from, s.edits())
+        } else if out > length {
+            to + (out - length) * speed_at(to, s.edits())
+        } else {
+            edited_time_at(s.trim_start_ms, s.trim_end_ms, out, s.edits()).0
+        }
+    }
+
     fn axis_len(&self) -> f64 {
         let p = self.project();
         if source_view(self) { p.segments[0].source_duration_ms as f64 } else { p.duration_ms as f64 }.max(1.0)
@@ -291,7 +305,8 @@ impl Editor {
                 // Label with the level fader.
                 let label = Rect::from_min_size(pos2(rect.left() + 12.0, y), vec2(LABEL_W - 24.0, LANE_H));
                 let name = role_label(tr.role, &tr.title, t);
-                p.text(label.left_top() + vec2(0.0, 10.0), Align2::LEFT_CENTER, &name, font_strong(12.0), TEXT);
+                let shown = crate::ui::grid::elided(ui, &name, font_strong(12.0), TEXT, label.width() - 44.0);
+                p.galley(label.left_top() + vec2(0.0, 10.0 - shown.size().y / 2.0), shown, TEXT);
                 let pct = (s.level(t) * 100.0).round() as u8;
                 p.text(label.right_top() + vec2(0.0, 10.0), Align2::RIGHT_CENTER, format!("{pct}%"), font_strong(11.5), color);
                 let fader = Rect::from_min_size(label.left_top() + vec2(-6.0, 22.0), vec2(label.width() + 12.0, 18.0));
@@ -386,6 +401,7 @@ impl Editor {
                     self.drag = Some(d);
                     self.grab_dx = hx - origin.map_or(hx, |o| o.x);
                     if let Drag::TrimStart(i) | Drag::TrimEnd(i) = d {
+                        self.trim_from = Some((segs[i].clone(), starts[i] as f64));
                         self.state.selected = i;
                     }
                 }
@@ -433,7 +449,7 @@ impl Editor {
                 }
                 Drag::TrimStart(i) => {
                     let s = &segs[i];
-                    let src = if source_view(self) { t } else { s.trim_start_ms as f64 + (t - starts[i] as f64) };
+                    let src = if source_view(self) { t } else { self.source_under(s, starts[i] as f64, t) };
                     let src = if fine { src } else { super::state::snap_to_frame(src, fps) };
                     self.state.set_trim_start(i, src);
                     // Preview the frame the segment now starts on.
@@ -442,7 +458,7 @@ impl Editor {
                 }
                 Drag::TrimEnd(i) => {
                     let s = &segs[i];
-                    let src = if source_view(self) { t } else { s.trim_start_ms as f64 + (t - starts[i] as f64) };
+                    let src = if source_view(self) { t } else { self.source_under(s, starts[i] as f64, t) };
                     let src = if fine { src } else { super::state::snap_to_frame(src, fps) };
                     self.state.set_trim_end(i, src);
                     // Preview the last frame kept.
@@ -460,6 +476,7 @@ impl Editor {
                 self.seek(t, true);
             }
             self.drag = None;
+            self.trim_from = None;
         }
 
         // Playhead.

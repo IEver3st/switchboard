@@ -114,6 +114,8 @@ pub fn run(open_ui: bool, recovery: service::Recovery) -> Result<()> {
         );
     }
     switchboard_capture::clock::now_hns();
+    Settings::repair();
+    crate::library_index::LibraryIndex::repair();
     let settings = Settings::load();
     let main = MainThread { tid: unsafe { GetCurrentThreadId() }, pending: Arc::new(Mutex::new(Pending::default())) };
     let (tx, rx) = mpsc::channel::<Msg>();

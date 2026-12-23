@@ -7,6 +7,7 @@
 //! splits and speed changes keep titles, overlays and keyframes in place.
 
 mod captions;
+pub mod files;
 pub mod store;
 mod timing;
 
@@ -525,6 +526,11 @@ impl Music {
         };
         let max_fade = active / 2;
         m.volume = self.volume.clamp(0.0, 1.0);
+        if let Some(d) = &mut m.ducking {
+            d.amount = d.amount.clamp(0.0, 1.0);
+            d.attack_ms = d.attack_ms.clamp(1, 2000);
+            d.release_ms = d.release_ms.clamp(1, 9000);
+        }
         m.fade_in_ms = self.fade_in_ms.clamp(0, max_fade);
         m.fade_out_ms = self.fade_out_ms.clamp(0, max_fade);
         m
@@ -653,6 +659,10 @@ impl Project {
                     *v = (*v).min(100);
                 }
             }
+            for t in s.audio_track_trims.iter_mut().flatten().flatten() {
+                t.start_ms = t.start_ms.clamp(0, s.source_duration_ms);
+                t.end_ms = t.end_ms.clamp(t.start_ms, s.source_duration_ms);
+            }
             if let Some(e) = &mut s.video_edits {
                 sanitize_edits(e);
             }
@@ -694,7 +704,7 @@ fn sanitize_edits(e: &mut VideoEdits) {
         }
         if let Some(c) = &mut o.content {
             c.retain(|ch| ch == '\n' || !ch.is_control());
-            c.truncate(500);
+            c.truncate(c.floor_char_boundary(500));
         }
     }
     e.speed_points.truncate(64);

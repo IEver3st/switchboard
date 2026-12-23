@@ -29,7 +29,7 @@ One executable, three roles:
 
 - On AMD adapters, direct AMF (`amfrt64.dll`) is tried first because AMD's Media Foundation encoders cap out below 120 fps at 1440p and can accept frames without emitting output; MF is tried if AMF cannot start. On non-AMD adapters, MF hardware encoders are tried first with event-driven `BeginGetEvent` pumping. If an MF encoder on AMD stays silent for 1 s, the pipeline switches to AMF on the same adapter. A codec producing zero frames (without GPU reset) is remembered per adapter for the session and falls back to H.264 with a note in Settings.
 - AMF wraps FIFO-cycled NV12 textures (`RENDER_TARGET | SHADER_RESOURCE`, flushed after `VideoProcessorBlt`) with an `AMFSurfaceObserver` so textures return to the pool only when AMF releases the surface.
-- An AMF or AMD MF encoder that errored, lost its device, stalled, or held frames over 1 s without output is **never** terminated: AMD's `Terminate`/MFT shutdown on a broken encoder can hang or crash in `amdxx64.dll` (seen 2026-11-08). Abandon it to the driver (~100 MB VRAM and 850 handles each) and log the abandonment. After 2 abandoned encoders (shared across AMF and AMD MF), or a device-removed/reset error after an earlier abandon, the service restarts itself in a fresh process (up to 3 times in 10 min with 10/30/60 s backoff); if exhausted, retries stop and the Replay popover offers Restart Switchboard.
+- An AMF or AMD MF encoder that errored, lost its device, stalled, or held frames over 1 s without output is **never** terminated: AMD's `Terminate`/MFT shutdown on a broken encoder can hang or crash in `amdxx64.dll` (seen 2026-11-08). Abandon it to the driver (~100 MB VRAM and 850 handles each) and log the abandonment. After 2 abandoned encoders (shared across AMF and AMD MF), or a device-removed/reset error after an earlier abandon, the service restarts itself in a fresh process (up to 3 times in 10 min with 10/30/60 s backoff); if exhausted, retries stop the Replay popover offers Restart Switchboard. `DXGI_ERROR_UNSUPPORTED` (seen while an AMD driver update was installing, 2026-12-22) and `DXGI_ERROR_NOT_CURRENTLY_AVAILABLE` from device creation count as a lost device, so an earlier abandoned encoder leads to a fresh process instead of endless retries.
 - HEVC and AV1 use 0.7x H.264 bitrate. Sharing re-encodes them to H.264 because stream-copy is H.264 only, using `-hwaccel d3d11va -c:v av1` for AV1 inputs when hardware export is available (software fallback on failure).
 - Editor hardware decoding (`crates/media`) only omits `MF_MT_FRAME_SIZE` for H.264 (avoiding Microsoft's H.264 MFT CPU frame pool) and falls back to the unstripped type; AV1 and HEVC keep `MF_MT_FRAME_SIZE` because Microsoft's AV1 Video Extension MFT rejects input types without it.
 - HDR displays: WGC delivers FP16 scRGB, which `tonemap.rs` maps to SDR using the display's SDR white level (verified on a forced path only; no HDR display tested).
@@ -42,11 +42,24 @@ One executable, three roles:
 - `media/player.rs` keeps 3 frames ahead, waits for each frame's time on a high-resolution timer, and rebuilds the decoder after a device loss (at most 5 times in 30 s).
 - Waveforms read AAC packets straight from the MP4 index and decode them on several below-normal threads (`media/aac.rs`). Files that path can't read use the Media Foundation source reader. Closing the editor cancels the work.
 
+## Export
+
+- Montage segments are rendered to `.mov` with PCM audio and the sound is encoded to AAC once, in the final step. Encoding each segment to AAC added about 30 ms of audio delay per cut. `alimiter` runs with `latency=1` so its look-ahead adds none either.
+
+## Saved files
+
+- The library, settings, projects and the clip index are written to a temporary file, flushed and renamed (`project/files.rs`), and reads retry for half a second while another process holds them. A damaged file is copied to `<name>.invalid-<time>.json`, everything readable in it is kept, and the repaired version is saved. A clip named only in a damaged project list still counts as in use, so it is never deleted as unused.
+
+## Window
+
+- `App::shortcuts` handles keys on Clips and Settings only and `App::editor_keys` handles them in the editor. Both stand down while a dialog or menu is open, or a text field had focus on the last pass, because egui drops focus before either runs when Esc is pressed.
+- Chinese, Japanese and Korean names use the Windows fonts, mapped read-only from disk so they add no private memory (`theme.rs`). Right-to-left text is not shaped.
+
 ## Session recording
 
 - `capture/session.rs` copies encoded packets out of the disk ring, so a session adds nothing to the capture callbacks and, at the default Same as replay setting, no second encoder. If replay is off, the service starts the engine for the session alone and stops it when the session ends.
 - While recording, a part is `<name>.session-writing` (media) plus `.session-index` (packet index and moments). Stopping writes the MP4 index into the media file and renames it, so a long session is never copied. Settings changes that alter the video format, and 3.9 GB on FAT volumes, close the part and start the next one.
-- Leftovers are finished on the next start (`session::recover`), and half-written cuts are removed. Folders that held a session are kept in `session-folders.json`, so changing the clips folder does not orphan one. Files another process holds open are left alone.
+- Leftovers are finished on the next start (`session::recover`), and half-written cuts are removed. Folders that held a session are kept in `session-folders.json`, so changing the clips folder does not orphan one. Files another process holds open are left alone. An index that can't be read is renamed to `.session-unreadable` and reported once; its media stays next to it. If power was lost after the media was named but before the index was removed, the finished MP4 is added to the library as usual.
 - An engine restart keeps the session open and resumes from the oldest keyframe in the new ring. A gap over 1 s is closed up instead of recorded as a frozen picture, and moments keep their place.
 - Recording stops itself, and finishes the file, when free space falls below 2 GB. It will not start below 3 GB.
 - With Sessions > Video on Smaller (1080p, 60 fps, High) while replay runs at a higher setting, the service runs a second engine for the session (`session_engine`). Turning replay on or off mid-session moves the running engine between the two roles instead of restarting it. If a second encoder can't start or fails, the session uses the replay's video; if the replay's engine fails, the session keeps recording on its own.

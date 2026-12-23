@@ -31,11 +31,15 @@ impl App {
             return;
         }
         let Some(clip) = self.lib.find(file) else { return };
-        let (lead, tail, picked) = picked.unwrap_or_else(|| (LEAD_MS, TAIL_MS, self.lib.markers(file).iter().map(|m| m.offset_ms).collect()));
+        let (lead, tail, mut picked) = picked.unwrap_or_else(|| (LEAD_MS, TAIL_MS, self.lib.markers(file).iter().map(|m| m.offset_ms).collect()));
+        picked.sort_unstable();
         let duration = clip.seconds().map_or(i64::MAX, |s| (s * 1000.0) as i64);
         let mut ranges: Vec<(i64, i64, i64)> = Vec::new();
         for at in picked {
             let (from, to) = ((at - lead).max(0), (at + tail).min(duration));
+            if from >= to {
+                continue;
+            }
             match ranges.last_mut() {
                 Some(r) if from <= r.1 => r.1 = r.1.max(to),
                 _ => ranges.push((from, to, at)),

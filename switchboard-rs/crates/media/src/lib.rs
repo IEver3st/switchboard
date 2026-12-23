@@ -355,7 +355,7 @@ impl FrameGrabber {
     /// `exact = false`: the sync frame at or before `source_ms` (fast).
     /// `exact = true`: the frame shown at `source_ms` (decodes up to one GOP).
     pub fn grab(&mut self, source_ms: f64, exact: bool) -> Result<Frame> {
-        let target = source_ms.clamp(0.0, self.duration_ms.max(0.0));
+        let target = source_ms.clamp(0.0, (self.duration_ms - 1.0).max(0.0));
         self.decoder.seek(target)?;
         let mut prev: Option<video::Decoded> = None;
         loop {

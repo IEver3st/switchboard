@@ -769,7 +769,7 @@ impl Controller {
         self.out_ms = seg_start + source_to_edited_ms(seg.trim_start_ms as f64, pos, seg.edits());
         // A freeze starts at this source point: hold the frame.
         let crossed_freeze = seg.edits().is_some_and(|e| {
-            e.freezes.iter().any(|f| {
+            e.freezes.iter().filter(|f| f.time_ms >= seg.trim_start_ms && f.time_ms < seg.trim_end_ms).any(|f| {
                 let begins = seg_start + source_to_edited_ms(seg.trim_start_ms as f64, f.time_ms as f64, seg.edits());
                 self.out_ms >= begins && self.out_ms < begins + f.duration_ms as f64
             })
