@@ -17,13 +17,13 @@ mod link;
 mod review;
 mod settings_page;
 mod framing;
-mod share;
+pub(crate) mod share;
 mod shelf;
 mod sources;
 mod theme;
 pub(crate) mod task;
 pub(crate) mod thumbs;
-mod vertical;
+pub(crate) mod vertical;
 mod widgets;
 
 use std::path::PathBuf;

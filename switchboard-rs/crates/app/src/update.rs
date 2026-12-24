@@ -9,7 +9,7 @@
 //! installed when the user picks "Restart to update" or the next time the
 //! service starts, never in the middle of a session.
 //!
-//! Installing renames the running exe to `<exe>.old` (Windows allows renaming
+//! Installing renames the running exe to a free `<exe>.old` name (Windows allows renaming
 //! a running exe), copies the staged build into place and starts it with
 //! `--after-update`; the new process waits for the old one to exit.
 
@@ -234,8 +234,8 @@ fn check_and_stage(progress: &dyn Fn(f32, &str)) -> Result<Option<String>> {
 /// Swaps the staged build in and starts it. The caller quits right after.
 pub fn install(staged: &Path, open_ui: bool) -> Result<()> {
     let exe = std::env::current_exe()?;
-    let old = old_path(&exe);
-    let _ = std::fs::remove_file(&old);
+    cleanup_previous();
+    let old = unused_old_path(&exe);
     std::fs::rename(&exe, &old).context("couldn't move the running version aside")?;
     if let Err(e) = std::fs::copy(staged, &exe) {
         let _ = std::fs::rename(&old, &exe);
@@ -255,10 +255,17 @@ pub fn install(staged: &Path, open_ui: bool) -> Result<()> {
     Ok(())
 }
 
-fn old_path(exe: &Path) -> PathBuf {
-    let mut s = exe.as_os_str().to_owned();
-    s.push(".old");
-    PathBuf::from(s)
+const OLD_SUFFIX: &str = ".old";
+
+pub fn unused_old_path(exe: &Path) -> PathBuf {
+    (0..)
+        .map(|n| {
+            let mut s = exe.as_os_str().to_owned();
+            s.push(if n == 0 { OLD_SUFFIX.to_string() } else { format!("{OLD_SUFFIX}{n}") });
+            PathBuf::from(s)
+        })
+        .find(|p| !p.exists())
+        .unwrap()
 }
 
 /// A build running from a Cargo `target` folder. Every push publishes a
@@ -268,10 +275,13 @@ pub fn is_dev_build() -> bool {
     std::env::current_exe().is_ok_and(|exe| exe.components().any(|c| c.as_os_str().eq_ignore_ascii_case("target")))
 }
 
-/// After an update: remove the previous version once it has exited.
 pub fn cleanup_previous() {
-    if let Ok(exe) = std::env::current_exe() {
-        let _ = std::fs::remove_file(old_path(&exe));
+    let Ok(exe) = std::env::current_exe() else { return };
+    let (Some(dir), Some(name)) = (exe.parent(), exe.file_name()) else { return };
+    let old = format!("{}{OLD_SUFFIX}", name.to_string_lossy()).to_lowercase();
+    let Ok(files) = std::fs::read_dir(dir) else { return };
+    for f in files.flatten().filter(|f| f.file_name().to_string_lossy().to_lowercase().starts_with(&old)) {
+        let _ = std::fs::remove_file(f.path());
     }
 }
 

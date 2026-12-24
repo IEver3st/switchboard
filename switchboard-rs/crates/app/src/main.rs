@@ -7,6 +7,8 @@
 //! - `switchboard --ui`: the window, started on demand and exited on close.
 //! - `switchboard --media-host`: video decoding for the window, started by
 //!   it on demand and exited when the window no longer needs it.
+//! - `switchboard --mcp`: a Model Context Protocol server on stdin and
+//!   stdout, started and closed by an AI app.
 
 mod auto;
 mod diagnostics;
@@ -16,6 +18,7 @@ mod library_index;
 mod listen;
 mod media_client;
 mod media_host;
+mod mcp;
 mod migrate;
 mod packs;
 mod pipe;
@@ -25,6 +28,7 @@ mod scene;
 mod service;
 mod settings;
 mod shell;
+mod glow;
 mod toast;
 mod transcribe;
 mod tray;
@@ -62,6 +66,10 @@ fn main() -> anyhow::Result<()> {
     if args.first().map(String::as_str) == Some(voice::HELPER_ARG) {
         start_log("voice");
         return voice::helper(args.get(1).map_or(voice::DEFAULT_PHRASE, |p| p), args.get(2).map_or("", |d| d));
+    }
+    if args.first().map(String::as_str) == Some(mcp::ARG) {
+        start_log("mcp");
+        return mcp::run();
     }
     if args.first().map(String::as_str) == Some("--review-shot") {
         let num = |i: usize, d: f32| args.get(i).and_then(|v| v.parse().ok()).unwrap_or(d);

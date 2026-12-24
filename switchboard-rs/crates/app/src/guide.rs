@@ -219,7 +219,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
 
 /// The named display's rectangle in physical desktop pixels (the process is
 /// per-monitor DPI aware), falling back to the primary display.
-fn monitor_rect(device: Option<&str>) -> Option<(RECT, HMONITOR)> {
+pub fn monitor_rect(device: Option<&str>) -> Option<(RECT, HMONITOR)> {
     struct Search<'a> {
         device: Option<&'a str>,
         found: Option<(RECT, HMONITOR)>,

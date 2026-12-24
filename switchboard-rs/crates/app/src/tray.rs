@@ -27,6 +27,7 @@ use crate::pipe;
 use crate::protocol::Request;
 use crate::service::{self, Msg};
 use crate::settings::{Settings, VerticalGuide};
+use crate::glow::Glow;
 use crate::toast::Toast;
 
 const WM_TRAY_UPDATE: u32 = WM_APP + 1;
@@ -35,6 +36,7 @@ const WM_TOAST: u32 = WM_APP + 3;
 const WM_QUIT_APP: u32 = WM_APP + 4;
 const WM_GUIDE: u32 = WM_APP + 5;
 const WM_WATCH_FOREGROUND: u32 = WM_APP + 7;
+const WM_GLOW: u32 = WM_APP + 8;
 
 static DISPLAY_TX: std::sync::OnceLock<mpsc::Sender<Msg>> = std::sync::OnceLock::new();
 
@@ -63,6 +65,7 @@ struct Pending {
     tray: Option<TrayState>,
     shortcuts: Option<Shortcuts>,
     toast: Option<(bool, String, String)>,
+    glow: Option<Option<String>>,
     guide: Option<(VerticalGuide, Option<String>)>,
 }
 
@@ -90,6 +93,10 @@ impl MainThread {
     pub fn toast(&self, ok: bool, title: String, detail: String) {
         self.pending.lock().unwrap().toast = Some((ok, title, detail));
         self.post(WM_TOAST);
+    }
+    pub fn glow(&self, device: Option<String>) {
+        self.pending.lock().unwrap().glow = Some(device);
+        self.post(WM_GLOW);
     }
     /// Shows, moves or hides the framing guide on the named display.
     pub fn set_guide(&self, guide: VerticalGuide, device: Option<String>) {
@@ -232,6 +239,7 @@ pub fn run(open_ui: bool, recovery: service::Recovery) -> Result<()> {
         .spawn(move || supervise(settings, rx, service_tx, service_main, open_ui, recovery))?;
 
     let mut toast = Toast::default();
+    let mut glow = Glow::default();
     let mut guide = Guide::default();
     let _ = DISPLAY_TX.set(tx.clone());
     let displays = display_watch();
@@ -265,6 +273,11 @@ pub fn run(open_ui: bool, recovery: service::Recovery) -> Result<()> {
                 WM_TOAST => {
                     if let Some((ok, title, detail)) = main.pending.lock().unwrap().toast.take() {
                         toast.show(ok, &title, &detail);
+                    }
+                }
+                WM_GLOW => {
+                    if let Some(device) = main.pending.lock().unwrap().glow.take() {
+                        glow.show(device.as_deref());
                     }
                 }
                 WM_GUIDE => {
@@ -309,6 +322,7 @@ pub fn run(open_ui: bool, recovery: service::Recovery) -> Result<()> {
         }
     }
     drop(guide);
+    drop(glow);
     drop(tray);
     Ok(())
 }

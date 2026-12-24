@@ -14,15 +14,17 @@ Detailed reference notes moved out of `AGENTS.md`. Keep this file synced when ad
 | `crates/autocapture` | Game event detection and reaction clipping |
 | `crates/log` | Rotating per-role logs and crash reports |
 
-One executable, three roles:
+One executable, five roles:
 
 - `--background` (default): service. Owns settings (`%LOCALAPPDATA%\Switchboard Native\settings.json`), capture engine, tray, hotkey and notices. Single instance via `Local\SwitchboardNative` mutex.
 - `--ui`: window. Started on demand, exits when closed, talks to service over a per-user named pipe (JSON lines, `protocol.rs`). Renders `ServiceState` snapshots and sends requests; captured frames and audio never cross the pipe.
 - `--media-host`: editor decoding, kept out of the window process.
+- `--voice <phrase> <microphone>`: listens for the save phrase (see Speech and sound).
+- `--mcp`: MCP server on stdin and stdout, started by the user's AI app and ended when that app closes stdin (see MCP server).
 
 ## Logs and diagnostics
 
-- Logs: `%LOCALAPPDATA%\Switchboard Native\Logs\{service,ui,media}.log` (rotated) plus `crash-<role>-<time>.txt`.
+- Logs: `%LOCALAPPDATA%\Switchboard Native\Logs\{service,ui,media,voice,mcp}.log` (rotated) plus `crash-<role>-<time>.txt`.
 - `diagnostics::report` (Settings > Diagnostics > Copy diagnostics; Settings > General > Report a problem) collects versions, encoder/codec, frames, track errors, settings, crash reports and log tails with user profile and name redacted.
 
 ## Encoders and HDR
@@ -73,12 +75,25 @@ One executable, three roles:
 - Nothing leaves the PC. `packs.rs` downloads pinned models on first use into `%LOCALAPPDATA%\Switchboard Native\Speech` and checks size and SHA-256: YAMNet (7.5 MB, Find moments), whisper.cpp with the small model and Silero VAD (199 MB, captions). Uninstall removes them.
 - Find moments (`listen.rs`): `media/speech.rs` decodes voices to 16 kHz mono and `media/sound_events.rs` runs YAMNet in plain Rust. It ranks laughing, shouting, several people talking and loud parts. Without the model it falls back to loudness.
 - Captions (`transcribe.rs`): one `whisper-cli` run per voice track at below-normal priority, in a job object tied to the window, so closing the window or cancelling ends it. Work files live in the Speech folder, and leftovers are removed when the window next opens.
-- Save by voice (`voice.rs`): the service runs `switchboard --voice <phrase> <microphone>` while an engine runs and the setting is on. That helper opens its own 16 kHz microphone stream and feeds sherpa-onnx's 3.3M-parameter keyword model, one CPU thread, about 3% of a core and 55 MB. It prints `heard`, `listening` or `problem …` lines; the service saves the clip. It skips decoding after 2 s of silence. The helper keeps the model and its DLLs out of the recorder, so stopping is a process kill and a crash there can't end a recording. The model and runtime (25 MB) download on first use into the Speech folder. Phrases are spelled with the model's own word pieces, so only English works. Windows' SAPI recognizer was dropped: next to dictation it missed real speech, and alone it fired 25 times in 10 minutes of game talk.
+- Save by voice (`voice.rs`): the service runs `switchboard --voice <phrase> <microphone>` while an engine runs and the setting is on. That helper opens its own 16 kHz microphone stream and feeds sherpa-onnx's 3.3M-parameter keyword model, one CPU thread, about 3% of a core and 55 MB. It prints `heard`, `listening` or `problem …` lines; the service saves the clip. It skips decoding after 2 s of silence. The helper keeps the model and its DLLs out of the recorder, so stopping is a process kill and a crash there can't end a recording. The model and runtime (25 MB) download on first use into the Speech folder. Phrases are spelled with the model's own word pieces, so only English works. Each phrase is given to the model in its six likeliest spellings, with eight search paths. The helper levels the microphone first (`Ears::level`, up to 20x), because the model misses quiet speech. Windows' SAPI recognizer was dropped: next to dictation it missed real speech, and alone it fired 25 times in 10 minutes of game talk.
 - Vertical clips (`ui/vertical.rs`): one background job in the window exports each picked moment at up to 1080x1920 and about 24 Mbps. Closing the window cancels it.
 
 ## FFmpeg provisioning
 
 Recording, saving and editing never use FFmpeg. Sharing locates it in order: `SWITCHBOARD_FFMPEG`/`SWITCHBOARD_FFPROBE`, next to the exe, `PATH`, `%LOCALAPPDATA%\Switchboard Native\FFmpeg\<PINNED_FFMPEG>`, then the 0.9 install. If missing, the service downloads the pinned build once on start (`ffmpeg_setup::ensure`, one thread, no polling) and publishes progress via `ServiceState.ffmpeg`; the share dialog waits and sends `InstallFfmpeg` once to retry. `ffmpeg_setup.rs` verifies size and SHA-256 before unpacking. The executable links CRT statically (`switchboard-rs/.cargo/config.toml`). Bumping the version updates `PINNED_FFMPEG`, URLs, `SIZE` and `SHA256` together. Uninstall removes the provisioned copy.
+
+## MCP server
+
+- `mcp/mod.rs` speaks JSON-RPC lines over stdio. It serves revision 2026-07-28 (no handshake, version in `_meta`, `server/discover`) and the `initialize` revisions back to 2024-11-05. Each tool call runs on its own thread, reports progress when asked, and stops on `notifications/cancelled`.
+- `mcp/live.rs` opens the service pipe for one call only. A connected client makes the service publish its state every second, so an idle AI app must not hold a connection.
+- `mcp/shelf.rs` reads the library directly. Every change to clips, settings or recording goes through the service, except deletion, which moves files to the Recycle Bin. Clip names are checked against the clips folder, so a tool can't reach other files.
+- `mcp/render.rs` runs exports, captions and Find moments one at a time (`ONE_HEAVY_JOB`), with the same code as the window.
+- `mcp/schema.rs` is the only list of tools and options; `tools::call` rejects options that aren't in it.
+- The process keeps its exe locked while an AI app is open. `update.rs` therefore moves the old exe to a free `.old` name instead of assuming the last one can be deleted.
+
+## Save glow
+
+`glow.rs` draws a soft light at the top of the recorded display after the service confirms a manual clip, a session, or an Auto Capture clip whose notice is on. It is a layered, click-through window on the tray thread, excluded from capture; if Windows can't exclude it, it isn't shown. It repaints about 1.8 s per save and holds no bitmap or timer afterwards. Exclusive fullscreen games cover it.
 
 ## Polling inventory
 
@@ -99,6 +114,8 @@ Recording, saving and editing never use FFmpeg. Sharing locates it in order: `SW
 | `app/media_client.rs` | 3 s (`LINGER`) | Keep media host warm between clips | Linger expires |
 | `app/voice.rs` helper | 10 s (`MIC_RETRY`) | Reopen a microphone that is missing or failed | Microphone opens, setting off or no engine |
 | `app/voice.rs` | 10 s doubling to 10 min (`FIRST_RETRY`, `LAST_RETRY`) | Restart voice recognition after a failed download or a crash | Helper runs, setting off or no engine |
+| `app/glow.rs` | 15 ms (`FRAME_MS`) | Fade the save glow | 1.8 s after the save |
+| `app/mcp/live.rs` | 200 ms (`CANCEL_CHECK`) | Cancel check while waiting for the service | Tool call ends |
 | `app/transcribe.rs` | 100 ms | Caption progress and cancel | Transcription ends |
 | `app/ui/vertical.rs` | 100 ms | Cancel check between export progress messages | Export ends |
 | `app/ui/library.rs` | 10 s (`MISSING_RETRY`) | Re-check clips whose files were missing | Window closes |

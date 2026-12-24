@@ -362,6 +362,7 @@ impl Service<'_> {
                 self.saving = false;
                 match result {
                     Ok(clip) => {
+                        self.glow();
                         if let Some(file) = clip.path.file_name().map(|n| n.to_string_lossy().to_string()) {
                             let entry = self.index.entry(&file);
                             entry.source = CaptureSource::Manual;
@@ -1112,6 +1113,7 @@ impl Service<'_> {
                     let played = games.iter().max_by_key(|g| g.1).map(|g| g.0.clone());
                     self.register_session(&done, played);
                     self.trim_sessions(&done.clip.path);
+                    self.glow();
                     if self.settings.show_toast {
                         let moments = match done.moments.len() {
                             0 => String::new(),
@@ -1297,11 +1299,15 @@ impl Service<'_> {
             self.finish_session();
         }
         let autostart_changed = new.start_with_windows != self.settings.start_with_windows;
+        let glow_turned_on = new.save_glow && !self.settings.save_glow;
         let guide_changed =
             new.vertical_guide != self.settings.vertical_guide || new.display_index != self.settings.display_index;
         self.settings = new;
         if guide_changed {
             self.sync_guide();
+        }
+        if glow_turned_on {
+            self.glow();
         }
         let _ = self.settings.save();
         self.updater.set_automatic(self.settings.auto_update);
@@ -1530,6 +1536,7 @@ impl Service<'_> {
                     self.broadcast(Event::LibraryChanged);
                 }
                 if self.settings.auto_capture.notify_when_saved {
+                    self.glow();
                     self.main.toast(true, format!("Auto Capture saved \u{b7} {}", seconds_label(clip.seconds)), req.title.clone());
                 }
                 self.broadcast(Event::ClipSaved { clip: clip.clone() });
@@ -1552,6 +1559,12 @@ impl Service<'_> {
             self.refresh_displays();
         }
         self.push_guide();
+    }
+
+    fn glow(&self) {
+        if self.settings.save_glow {
+            self.main.glow(self.displays.get(self.settings.display_index).map(|d| d.device_name.clone()));
+        }
     }
 
     fn push_guide(&self) {

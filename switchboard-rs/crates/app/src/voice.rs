@@ -28,9 +28,14 @@ const PHRASE_CHARS: usize = 40;
 const SHORTEST_PHRASE: usize = 4;
 const RATE: u32 = 16_000;
 const CHUNK: usize = RATE as usize / 10;
-const BOOST: f32 = 1.5;
-const CERTAINTY: f32 = 0.1;
-const QUIET: f32 = 0.003;
+const BOOST: f32 = 2.5;
+const CERTAINTY: f32 = 0.05;
+const SPELLINGS: usize = 6;
+const PATHS: i32 = 8;
+const LOUDNESS: f32 = 0.3;
+const MOST_GAIN: f32 = 20.0;
+const LOUDNESS_FADE: f32 = 0.98;
+const QUIET: f32 = 0.0015;
 const QUIET_CHUNKS: usize = 20;
 const KEPT_CHUNKS: usize = 3;
 const AGAIN_AFTER: Duration = Duration::from_secs(3);
@@ -222,7 +227,7 @@ pub fn helper(phrase: &str, device: &str) -> Result<()> {
             let mut chunk = [0f32; CHUNK];
             loop {
                 microphone.fill(&mut chunk)?;
-                if ears.hear(&chunk) {
+                if ears.hear(&mut chunk) {
                     say(HEARD);
                 }
             }
@@ -238,15 +243,29 @@ struct Ears {
     spotter: Spotter,
     quiet: usize,
     before: Vec<f32>,
+    loudest: f32,
+    gain: f32,
 }
 
 impl Ears {
     fn new(spotter: Spotter) -> Ears {
-        Ears { spotter, quiet: 0, before: Vec::with_capacity(CHUNK * (KEPT_CHUNKS + 1)) }
+        Ears { spotter, quiet: 0, before: Vec::with_capacity(CHUNK * (KEPT_CHUNKS + 1)), loudest: LOUDNESS / MOST_GAIN, gain: MOST_GAIN }
     }
 
-    fn hear(&mut self, chunk: &[f32]) -> bool {
-        self.quiet = if chunk.iter().any(|s| s.abs() > QUIET) { 0 } else { self.quiet + 1 };
+    fn level(&mut self, chunk: &mut [f32], peak: f32) {
+        self.loudest = peak.max(self.loudest * LOUDNESS_FADE);
+        let from = self.gain;
+        self.gain = (LOUDNESS / self.loudest).min(MOST_GAIN);
+        let step = (self.gain - from) / chunk.len() as f32;
+        for (i, sample) in chunk.iter_mut().enumerate() {
+            *sample *= from + step * i as f32;
+        }
+    }
+
+    fn hear(&mut self, chunk: &mut [f32]) -> bool {
+        let peak = chunk.iter().fold(0f32, |most, s| most.max(s.abs()));
+        self.quiet = if peak > QUIET { 0 } else { self.quiet + 1 };
+        self.level(chunk, peak);
         if self.quiet > QUIET_CHUNKS {
             self.before.extend_from_slice(chunk);
             let extra = self.before.len().saturating_sub(CHUNK * KEPT_CHUNKS);
@@ -315,10 +334,11 @@ unsafe fn function<F: Copy>(library: HMODULE, name: &std::ffi::CStr) -> Result<F
 impl Spotter {
     fn open(tools: &VoiceTools, phrase: &str) -> Result<Spotter> {
         let vocabulary = pieces(&std::fs::read(&tools.vocabulary)?);
-        let Some(sounds) = spell(phrase, &vocabulary) else {
+        let spellings = spell(phrase, &vocabulary);
+        if spellings.is_empty() {
             bail!("Only English words can be used, so \u{201c}{phrase}\u{201d} can't be recognized.");
-        };
-        let keywords = format!("{sounds} @phrase\n");
+        }
+        let keywords: String = spellings.iter().enumerate().map(|(i, sounds)| format!("{sounds} @phrase{i}\n")).collect();
         let tokens = std::fs::read(&tools.tokens)?;
         let text = |p: &Path| CString::new(p.to_string_lossy().as_bytes());
         let (encoder, decoder, joiner) = (text(&tools.encoder)?, text(&tools.decoder)?, text(&tools.joiner)?);
@@ -336,8 +356,8 @@ impl Spotter {
                 provider: c"cpu".as_ptr(),
                 tokens_buf: tokens.as_ptr().cast(),
                 tokens_buf_size: tokens.len() as i32,
-                max_active_paths: 4,
-                num_trailing_blanks: 1,
+                max_active_paths: PATHS,
+                num_trailing_blanks: 0,
                 keywords_score: BOOST,
                 keywords_threshold: CERTAINTY,
                 keywords_buf: keywords.as_ptr().cast(),
@@ -434,32 +454,20 @@ fn pieces(model: &[u8]) -> Vec<(String, f32)> {
     found
 }
 
-fn spell(phrase: &str, vocabulary: &[(String, f32)]) -> Option<String> {
-    let mut sounds: Vec<&str> = Vec::new();
-    for word in phrase.to_uppercase().split_whitespace() {
-        let word = format!("\u{2581}{word}");
-        let mut best: Vec<Option<(f32, &str)>> = vec![None; word.len() + 1];
-        best[0] = Some((0.0, ""));
-        for start in 0..word.len() {
-            let Some((so_far, _)) = best[start] else { continue };
-            for (piece, score) in vocabulary {
-                if word.as_bytes()[start..].starts_with(piece.as_bytes()) {
-                    let end = &mut best[start + piece.len()];
-                    if !piece.is_empty() && end.is_none_or(|(s, _)| so_far + score > s) {
-                        *end = Some((so_far + score, piece));
-                    }
-                }
-            }
-        }
-        let at = sounds.len();
-        let mut end = word.len();
-        while end > 0 {
-            let (_, piece) = best[end]?;
-            sounds.insert(at, piece);
-            end -= piece.len();
+fn spell(phrase: &str, vocabulary: &[(String, f32)]) -> Vec<String> {
+    let text: String = phrase.to_uppercase().split_whitespace().map(|word| format!("\u{2581}{word}")).collect();
+    let mut best: Vec<Vec<(f32, Vec<&str>)>> = vec![Vec::new(); text.len() + 1];
+    best[0].push((0.0, Vec::new()));
+    for start in 0..text.len() {
+        let so_far = std::mem::take(&mut best[start]);
+        for (piece, score) in vocabulary.iter().filter(|(p, _)| !p.is_empty() && text.as_bytes()[start..].starts_with(p.as_bytes())) {
+            let end = &mut best[start + piece.len()];
+            end.extend(so_far.iter().map(|(total, sounds)| (total + score, sounds.iter().copied().chain([piece.as_str()]).collect())));
+            end.sort_by(|a, b| b.0.total_cmp(&a.0));
+            end.truncate(SPELLINGS);
         }
     }
-    (!sounds.is_empty()).then(|| sounds.join(" "))
+    best.pop().unwrap_or_default().into_iter().filter(|(_, sounds)| !sounds.is_empty()).map(|(_, sounds)| sounds.join(" ")).collect()
 }
 
 struct Event(HANDLE);

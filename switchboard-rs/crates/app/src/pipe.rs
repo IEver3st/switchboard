@@ -214,7 +214,14 @@ pub fn send<T: Serialize>(w: &mut impl Write, msg: &T) -> std::io::Result<()> {
 const LONGEST_LINE: u64 = 1 << 20;
 
 /// Reads messages until the other end disconnects.
-pub fn read_loop<T: DeserializeOwned>(mut reader: BufReader<PipeReader>, mut on_msg: impl FnMut(T)) {
+pub fn read_loop<T: DeserializeOwned>(reader: BufReader<PipeReader>, mut on_msg: impl FnMut(T)) {
+    read_while(reader, |msg| {
+        on_msg(msg);
+        true
+    });
+}
+
+pub fn read_while<T: DeserializeOwned>(mut reader: BufReader<PipeReader>, mut on_msg: impl FnMut(T) -> bool) {
     let mut line = Vec::new();
     let mut oversized = false;
     while let Ok(n) = reader.by_ref().take(LONGEST_LINE).read_until(b'\n', &mut line) {
@@ -225,8 +232,9 @@ pub fn read_loop<T: DeserializeOwned>(mut reader: BufReader<PipeReader>, mut on_
         if complete
             && !oversized
             && let Ok(msg) = serde_json::from_slice::<T>(&line)
+            && !on_msg(msg)
         {
-            on_msg(msg);
+            break;
         }
         oversized = !complete;
         line.clear();

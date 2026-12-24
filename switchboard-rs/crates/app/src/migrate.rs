@@ -55,7 +55,7 @@ pub fn install_from_electron_update() -> Result<()> {
     std::fs::create_dir_all(&dir)?;
     let target = dir.join("Switchboard.exe");
     let me = std::env::current_exe()?;
-    let old = dir.join("Switchboard.exe.old");
+    let old = crate::update::unused_old_path(&target);
     if target.exists() {
         // A copy that is running can't be overwritten, but it can be renamed.
         let _ = std::fs::remove_file(&old);

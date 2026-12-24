@@ -176,7 +176,7 @@ pub struct Library {
     pub total_bytes: u64,
     pub scanned: bool,
     index: LibraryIndex,
-    meta: HashMap<PathBuf, (u64, SystemTime, Option<ProbeInfo>)>,
+    meta: Known,
 
     query: String,
     filters: Filters,
@@ -293,44 +293,7 @@ impl Library {
     /// time, so a rescan only opens new or changed files.
     pub fn refresh(&mut self) {
         self.today = today();
-        let mut clips = Vec::new();
-        let mut meta = HashMap::new();
-        if let Ok(entries) = std::fs::read_dir(&self.dir) {
-            for e in entries.flatten() {
-                let path = e.path();
-                let unfinished = path.file_name().is_some_and(|n| n.to_string_lossy().starts_with(".switchboard-"));
-                if unfinished || !path.extension().is_some_and(|x| x.eq_ignore_ascii_case("mp4")) {
-                    continue;
-                }
-                let Ok(m) = e.metadata() else { continue };
-                let modified = m.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-                let info = match self.meta.get(&path) {
-                    Some(&(size, time, info)) if size == m.len() && time == modified => info,
-                    _ => probe(&path),
-                };
-                meta.insert(path.clone(), (m.len(), modified, info));
-                let file_name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                let local = local_time(modified);
-                let mut clip = Clip {
-                    game: game_of(&path),
-                    title: String::new(),
-                    source: CaptureSource::Manual,
-                    favorite: false,
-                    session: false,
-                    events: Vec::new(),
-                    file_name,
-                    path,
-                    modified,
-                    day: days_from_civil(local.year, local.month, local.day),
-                    local,
-                    bytes: m.len(),
-                    info,
-                };
-                apply_meta(&mut clip, &self.index);
-                clips.push(clip);
-            }
-        }
-        clips.sort_by(|a, b| b.modified.cmp(&a.modified));
+        let (clips, meta) = scan(&self.dir, &self.index, &self.meta);
         self.total_bytes = clips.iter().map(|c| c.bytes).sum();
         let live: HashSet<&PathBuf> = clips.iter().map(|c| &c.path).collect();
         self.thumbs.retain(|p, _| live.contains(p));
@@ -665,6 +628,50 @@ fn apply_meta(c: &mut Clip, index: &LibraryIndex) {
     c.title = meta.and_then(|m| m.title.clone()).unwrap_or_else(|| {
         if c.session { default_title(&format!("{} session", c.game), c.local) } else { default_title(&c.game, c.local) }
     });
+}
+
+pub type Known = HashMap<PathBuf, (u64, SystemTime, Option<ProbeInfo>)>;
+
+pub fn scan(dir: &Path, index: &LibraryIndex, known: &Known) -> (Vec<Clip>, Known) {
+    let mut clips = Vec::new();
+    let mut meta = HashMap::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for e in entries.flatten() {
+            let path = e.path();
+            let unfinished = path.file_name().is_some_and(|n| n.to_string_lossy().starts_with(".switchboard-"));
+            if unfinished || !path.extension().is_some_and(|x| x.eq_ignore_ascii_case("mp4")) {
+                continue;
+            }
+            let Ok(m) = e.metadata() else { continue };
+            let modified = m.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            let info = match known.get(&path) {
+                Some(&(size, time, info)) if size == m.len() && time == modified => info,
+                _ => probe(&path),
+            };
+            meta.insert(path.clone(), (m.len(), modified, info));
+            let file_name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            let local = local_time(modified);
+            let mut clip = Clip {
+                game: game_of(&path),
+                title: String::new(),
+                source: CaptureSource::Manual,
+                favorite: false,
+                session: false,
+                events: Vec::new(),
+                file_name,
+                path,
+                modified,
+                day: days_from_civil(local.year, local.month, local.day),
+                local,
+                bytes: m.len(),
+                info,
+            };
+            apply_meta(&mut clip, index);
+            clips.push(clip);
+        }
+    }
+    clips.sort_by(|a, b| b.modified.cmp(&a.modified));
+    (clips, meta)
 }
 
 /// "SB FiveM · Oct 5, 9:30 PM", as the old app names clips.
