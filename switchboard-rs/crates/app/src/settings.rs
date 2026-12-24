@@ -42,6 +42,7 @@ pub struct Settings {
     pub vertical_clips: VerticalClips,
     pub clips_dir: Option<PathBuf>,
     pub show_toast: bool,
+    pub save_glow: bool,
     pub start_with_windows: bool,
     pub auto_capture: switchboard_autocapture::AutoCaptureSettings,
     /// Levels new edits start with: Game, Chat, Microphone (0..=100).
@@ -182,6 +183,7 @@ impl Default for Settings {
             vertical_clips: VerticalClips::default(),
             clips_dir: None,
             show_toast: true,
+            save_glow: true,
             start_with_windows: false,
             auto_capture: Default::default(),
             default_levels: [100, 100, 100],

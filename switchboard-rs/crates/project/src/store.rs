@@ -93,6 +93,10 @@ impl Store {
         &self.manifest.drafts
     }
 
+    pub fn projects(&self) -> &[Project] {
+        &self.manifest.drafts
+    }
+
     pub fn find_for_clip(&self, clip_id: &str) -> Option<&Project> {
         self.manifest.drafts.iter().find(|d| d.source_clip_id.as_deref() == Some(clip_id))
     }

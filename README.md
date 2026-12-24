@@ -31,6 +31,7 @@ It is one small native program written in Rust. There is no browser engine, no b
 - Replay picks up again by itself after the PC sleeps, and restarts itself if capture stops.
 - A global shortcut saves the clip, and a small notice confirms it without taking focus from your game.
 - **Save by voice** (off by default): say "clip that", or a phrase you choose, instead of pressing the shortcut. It listens on your PC, for English phrases, after a one-time 25 MB download.
+- **Save glow:** An optional soft teal light glows along the top edge of the recorded screen for under two seconds once a clip or session saves to disk, staying out of clips and never taking focus, and Auto Capture clips show it only when their own save notice is on.
 - Up to 4K at 30, 60, 120 or 144 fps, with Standard, High and Ultra quality.
 - **Show cursor** draws the mouse pointer into the video. **Record cursor track** (on by default) saves a `<clip>.cursor.json` beside each clip with the pointer's path and clicks on the clip's timeline, so an editor can draw its own cursor. Only the pointer position and the left, right and middle buttons are recorded. Moving a clip to the Recycle Bin from Switchboard takes its cursor track with it.
 
@@ -80,6 +81,10 @@ It is one small native program written in Rust. There is no browser engine, no b
 - Saves a clip when a supported game reports a kill, a round win or another highlight. Counter-Strike 2 is supported through its game state integration; War Thunder is experimental.
 - Reactions: saves a clip when you shout or laugh into your microphone, with adjustable sensitivity and cooldown.
 - New Auto Capture clips are flagged in the library until you look at them.
+
+### Connect AI apps (MCP)
+
+Switchboard includes a local MCP server over stdio (`Switchboard.exe --mcp`) that works with Claude Code, Codex, and other MCP apps. Open Settings to copy a ready-made setup. Once connected, your AI app can save clips, record sessions, search and look at clips, transcribe them, find loud or funny moments, cut and export, make vertical videos, and change settings. Deleted clips go to the Recycle Bin. The server itself runs on this PC, but pictures and transcripts the AI app asks for are sent to that app.
 
 ### Settings
 

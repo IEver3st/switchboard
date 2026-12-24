@@ -90,6 +90,16 @@ fn clip_sizes(duration_ms: i64, source_bytes: u64) -> Vec<(SizeTarget, String, S
 }
 const CLIP_DEFAULT: SizeTarget = SizeTarget::Megabytes(10);
 
+pub(crate) fn music_file(project: &Project) -> Result<Option<PathBuf>, String> {
+    let Some(music) = project.music.as_ref().filter(|m| !m.muted) else { return Ok(None) };
+    let dir = crate::settings::data_dir().join("projects").join("audio");
+    std::fs::read_dir(&dir)
+        .ok()
+        .and_then(|mut files| files.find_map(|e| e.ok().map(|e| e.path()).filter(|p| p.is_file() && p.file_stem().is_some_and(|s| s == music.asset.id.as_str()))))
+        .map(Some)
+        .ok_or_else(|| format!("The music file for \u{201c}{}\u{201d} is missing. Replace or remove it in the Music tab.", music.asset.name))
+}
+
 impl Share {
     pub fn new(project: Project, source_bytes: u64) -> Share {
         let montage = !project.is_clip_edit();
@@ -232,16 +242,13 @@ impl App {
                 }
             }
         }
-        let audible = share.project.music.as_ref().filter(|m| !m.muted);
-        let music = audible.and_then(|m| {
-            let dir = crate::settings::data_dir().join("projects").join("audio");
-            let mut files = std::fs::read_dir(&dir).ok()?;
-            files.find_map(|e| e.ok().map(|e| e.path()).filter(|p| p.is_file() && p.file_stem().is_some_and(|s| s == m.asset.id.as_str())))
-        });
-        if let (Some(m), None) = (audible, &music) {
-            share.phase = Phase::Failed(format!("The music file for \u{201c}{}\u{201d} is missing. Replace or remove it in the Music tab.", m.asset.name));
-            return;
-        }
+        let music = match music_file(&share.project) {
+            Ok(music) => music,
+            Err(message) => {
+                share.phase = Phase::Failed(message);
+                return;
+            }
+        };
         share.phase = Phase::Running;
         share.fraction = 0.0;
         share.stage = "Preparing";

@@ -2,9 +2,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use egui::{Align, Color32, CornerRadius, Frame, Layout, Margin, Rect, RichText, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
-use switchboard_export::{ExportJob, Progress, SizeTarget};
+use switchboard_export::{Encoders, ExportJob, Progress, SizeTarget};
 use switchboard_project::{
     Canvas, CaptionLine, CaptionStyle, CaptionWord, Captions, Facecam, Framing, FramingBackground, FramingKeyframe, FramingMode, Interpolation,
     Project, Segment, Speaker, VideoEdits, canvas_dimensions, now_ms,
@@ -44,9 +44,9 @@ enum Grab {
 }
 
 #[derive(Clone)]
-struct Finished {
-    file: String,
-    title: String,
+pub(crate) struct Finished {
+    pub file: String,
+    pub title: String,
 }
 
 pub(super) struct VerticalWork {
@@ -56,15 +56,15 @@ pub(super) struct VerticalWork {
     pub source: String,
 }
 
-struct Order {
-    source: Segment,
-    path: PathBuf,
-    dir: PathBuf,
-    game: String,
-    ranges: Vec<(i64, i64, i64)>,
-    look: VerticalClips,
-    tracks: Vec<(usize, Option<Speaker>)>,
-    language: String,
+pub(crate) struct Order {
+    pub source: Segment,
+    pub path: PathBuf,
+    pub dir: PathBuf,
+    pub game: String,
+    pub ranges: Vec<(i64, i64, i64)>,
+    pub look: VerticalClips,
+    pub tracks: Vec<(usize, Option<Speaker>)>,
+    pub language: String,
 }
 
 fn framing(look: &VerticalClips) -> Framing {
@@ -84,7 +84,7 @@ fn captions(style: CaptionStyle) -> Captions {
     Captions { style, y: CAPTION_HEIGHT, ..Default::default() }
 }
 
-fn camera_shape(camera: &mut Facecam, source: (f64, f64), canvas: (f64, f64)) {
+pub(crate) fn camera_shape(camera: &mut Facecam, source: (f64, f64), canvas: (f64, f64)) {
     let ratio = canvas.0 / (canvas.1 * camera.share) * source.1 / source.0;
     let widest = ratio.min(1.0);
     camera.width = camera.width.clamp(SMALLEST_CAMERA.min(widest), widest);
@@ -383,7 +383,7 @@ fn source_picker(ui: &mut Ui, ed: &Editor, v: &mut Vertical, (source, canvas): (
     ui.label(RichText::new(hint).font(font(12.0)).color(TEXT_DESCRIPTION));
 }
 
-fn make(order: Order, finished: &Mutex<Vec<Finished>>, job: &Job) -> Result<()> {
+pub(crate) fn make(order: Order, finished: &Mutex<Vec<Finished>>, job: &Job) -> Result<()> {
     let total = order.ranges.len();
     let _held = super::library::hold(&order.path);
     let (ffmpeg, ffprobe) = switchboard_export::locate_ffmpeg().context("FFmpeg isn't ready yet")?;
@@ -413,41 +413,41 @@ fn make(order: Order, finished: &Mutex<Vec<Finished>>, job: &Job) -> Result<()> 
         project.canvas_size = Canvas::Vertical;
         project.segments = vec![Segment { trim_start_ms: from, trim_end_ms: to, video_edits: Some(edits), ..order.source.clone() }];
         project.refresh();
-        let output = unused_name(&order.dir, &order.source.clip_id);
+        let output = unused_name(&order.dir, &order.source.clip_id, "vertical");
         let target = SizeTarget::Megabytes(project.duration_ms.max(1000) as u64 * MEGABYTES_PER_SECOND / 1000);
         let export = ExportJob { project, sources: vec![source.clone()], music_path: None, target, fit_within: Some(PHONE_SIZE), output };
-        let (tx, rx) = mpsc::channel();
-        let handle = switchboard_export::start(export, encoders.clone(), ffmpeg.clone(), Box::new(move |p| drop(tx.send(p))));
         let stage = format!("Making vertical clip {} of {total}", i + 1);
-        let outcome = loop {
-            if job.check().is_err() {
-                handle.cancel();
-            }
-            match rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(Progress::Rendering { fraction }) => job.stage(stage.as_str(), Some((i as f32 + fraction) / total as f32)),
-                Ok(Progress::Done { path, .. }) => break Ok(path),
-                Ok(Progress::Failed { message }) => break Err(message),
-                Ok(Progress::Cancelled) | Err(mpsc::RecvTimeoutError::Disconnected) => break Err("cancelled".into()),
-                Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
-            }
-        };
-        handle.join();
-        match outcome {
-            Ok(path) => {
-                let file = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                finished.lock().unwrap().push(Finished { file, title });
-            }
-            Err(message) => bail!(message),
-        }
+        let path = render(export, encoders.clone(), &ffmpeg, job, &|fraction| job.stage(stage.as_str(), Some((i as f32 + fraction) / total as f32)))?;
+        let file = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        finished.lock().unwrap().push(Finished { file, title });
     }
     Ok(())
 }
 
-fn unused_name(dir: &Path, source: &str) -> PathBuf {
+pub(crate) fn render(export: ExportJob, encoders: Encoders, ffmpeg: &Path, job: &Job, progress: &dyn Fn(f32)) -> Result<PathBuf> {
+    let (tx, rx) = mpsc::channel();
+    let handle = switchboard_export::start(export, encoders, ffmpeg.to_path_buf(), Box::new(move |p| drop(tx.send(p))));
+    let outcome = loop {
+        if job.check().is_err() {
+            handle.cancel();
+        }
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(Progress::Rendering { fraction }) => progress(fraction),
+            Ok(Progress::Done { path, .. }) => break Ok(path),
+            Ok(Progress::Failed { message }) => break Err(message),
+            Ok(Progress::Cancelled) | Err(mpsc::RecvTimeoutError::Disconnected) => break Err("cancelled".into()),
+            Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    };
+    handle.join();
+    outcome.map_err(anyhow::Error::msg)
+}
+
+pub(crate) fn unused_name(dir: &Path, source: &str, tag: &str) -> PathBuf {
     let stem = source.rsplit_once('.').map_or(source, |s| s.0);
     let game = stem.strip_prefix("SB_").and_then(|s| s.rsplitn(3, '_').nth(2)).unwrap_or("Desktop");
     let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-    let stamp = format!("{:04}-{:02}-{:02}_{:02}-{:02}-{:02}-vertical", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    let stamp = format!("{:04}-{:02}-{:02}_{:02}-{:02}-{:02}-{tag}", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
     (1..)
         .map(|n| dir.join(if n == 1 { format!("SB_{game}_{stamp}.mp4") } else { format!("SB_{game}_{stamp}-{n}.mp4") }))
         .find(|p| !p.exists())

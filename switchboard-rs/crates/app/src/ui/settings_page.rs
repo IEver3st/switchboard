@@ -389,6 +389,9 @@ impl App {
             row(ui, "Notices", "A small notice in the corner when a clip saves or a session starts. It never takes focus from your game.", None, |ui| {
                 toggle(ui, &mut s.show_toast, "Notices");
             });
+            row(ui, "Save glow", "A soft teal light along the top edge when a save finishes. It never appears in clips or takes focus.", None, |ui| {
+                toggle(ui, &mut s.save_glow, "Save glow");
+            });
         });
 
         section(ui, "Video", "Changing these restarts Instant Replay and clears what it has kept so far.", |ui| {
@@ -555,6 +558,8 @@ impl App {
             });
         });
 
+        self.ai_apps_section(ui);
+
         let update = state.map(|st| st.update.clone()).unwrap_or_default();
         section(ui, "Updates", "", |ui| {
             use crate::update::UpdatePhase as P;
@@ -628,6 +633,32 @@ impl App {
         });
 
         self.diagnostics(ui);
+    }
+
+    fn ai_apps_section(&mut self, ui: &mut Ui) {
+        const COPIED_FOR: f64 = 2.0;
+        let note = "Connect an AI app through MCP so you can ask it to save clips, search your library, look at clips, export videos, and change settings.";
+        section(ui, "AI apps", note, |ui| {
+            for (app, description, label, setup) in [
+                ("Claude Code", "Copies a command you run once in a terminal to add Switchboard.", "Copy command", crate::mcp::claude_code as fn() -> String),
+                ("Codex", "Paste the copied command into a terminal and run it once.", "Copy command", crate::mcp::codex),
+                ("Other apps", "A JSON entry that goes in your app\u{2019}s MCP settings file.", "Copy JSON", crate::mcp::json_entry),
+            ] {
+                row(ui, app, description, None, |ui| {
+                    let copied_id = egui::Id::new(("ai-app-copied", app));
+                    let now = ui.input(|i| i.time);
+                    let copied = ui.data(|d| d.get_temp::<f64>(copied_id)).is_some_and(|t| now - t < COPIED_FOR);
+                    if button(ui, Kind::Secondary, Some(icon::COPY), if copied { "Copied" } else { label }, true).clicked() {
+                        if shell::copy_text(&setup()).is_ok() {
+                            ui.data_mut(|d| d.insert_temp(copied_id, now));
+                            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(COPIED_FOR));
+                        } else {
+                            self.tell(false, "Couldn\u{2019}t copy to the clipboard. Please try again.".into());
+                        }
+                    }
+                });
+            }
+        });
     }
 
     fn auto_capture_section(&mut self, ui: &mut Ui, a: &mut AutoCaptureSettings, status: Option<&AutoStatus>, mic_on: bool, replay_on: bool) {
