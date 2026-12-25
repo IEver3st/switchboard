@@ -28,10 +28,10 @@ const PHRASE_CHARS: usize = 40;
 const SHORTEST_PHRASE: usize = 4;
 const RATE: u32 = 16_000;
 const CHUNK: usize = RATE as usize / 10;
-const BOOST: f32 = 2.5;
-const CERTAINTY: f32 = 0.05;
-const SPELLINGS: usize = 6;
-const PATHS: i32 = 8;
+const SPELLINGS: usize = 8;
+const PATHS: i32 = 12;
+const LISTENERS: usize = 2;
+const SECOND_LISTENER_LAG: usize = 2560;
 const LOUDNESS: f32 = 0.3;
 const MOST_GAIN: f32 = 20.0;
 const LOUDNESS_FADE: f32 = 0.98;
@@ -47,6 +47,15 @@ const CANNOT_LISTEN: i32 = 3;
 const LISTENING: &str = "listening";
 const HEARD: &str = "heard";
 const PROBLEM: &str = "problem ";
+
+struct Strictness {
+    boost: f32,
+    certainty: f32,
+    trailing_blanks: i32,
+}
+
+const SEVERAL_WORDS: Strictness = Strictness { boost: 2.5, certainty: 0.05, trailing_blanks: 0 };
+const ONE_WORD: Strictness = Strictness { boost: 1.5, certainty: 0.1, trailing_blanks: 1 };
 
 pub fn too_short(text: &str) -> bool {
     spoken(text).chars().count() < SHORTEST_PHRASE
@@ -315,7 +324,7 @@ type Handle = *const c_void;
 
 struct Spotter {
     spotter: Handle,
-    stream: Handle,
+    streams: [Handle; LISTENERS],
     accept: unsafe extern "C" fn(Handle, i32, *const f32, i32),
     ready: unsafe extern "C" fn(Handle, Handle) -> i32,
     decode: unsafe extern "C" fn(Handle, Handle),
@@ -339,6 +348,7 @@ impl Spotter {
             bail!("Only English words can be used, so \u{201c}{phrase}\u{201d} can't be recognized.");
         }
         let keywords: String = spellings.iter().enumerate().map(|(i, sounds)| format!("{sounds} @phrase{i}\n")).collect();
+        let strictness = if phrase.contains(' ') { SEVERAL_WORDS } else { ONE_WORD };
         let tokens = std::fs::read(&tools.tokens)?;
         let text = |p: &Path| CString::new(p.to_string_lossy().as_bytes());
         let (encoder, decoder, joiner) = (text(&tools.encoder)?, text(&tools.decoder)?, text(&tools.joiner)?);
@@ -357,9 +367,9 @@ impl Spotter {
                 tokens_buf: tokens.as_ptr().cast(),
                 tokens_buf_size: tokens.len() as i32,
                 max_active_paths: PATHS,
-                num_trailing_blanks: 0,
-                keywords_score: BOOST,
-                keywords_threshold: CERTAINTY,
+                num_trailing_blanks: strictness.trailing_blanks,
+                keywords_score: strictness.boost,
+                keywords_threshold: strictness.certainty,
                 keywords_buf: keywords.as_ptr().cast(),
                 keywords_buf_size: keywords.len() as i32,
                 ..std::mem::zeroed()
@@ -368,10 +378,16 @@ impl Spotter {
             if spotter.is_null() {
                 bail!("Voice recognition doesn't run on this PC");
             }
+            let accept: unsafe extern "C" fn(Handle, i32, *const f32, i32) = function(library, c"SherpaOnnxOnlineStreamAcceptWaveform")?;
+            let streams: [Handle; LISTENERS] = std::array::from_fn(|_| stream(spotter));
+            for (i, stream) in streams.iter().enumerate() {
+                let lag = vec![0f32; i * SECOND_LISTENER_LAG];
+                accept(*stream, RATE as i32, lag.as_ptr(), lag.len() as i32);
+            }
             Ok(Spotter {
                 spotter,
-                stream: stream(spotter),
-                accept: function(library, c"SherpaOnnxOnlineStreamAcceptWaveform")?,
+                streams,
+                accept,
                 ready: function(library, c"SherpaOnnxIsKeywordStreamReady")?,
                 decode: function(library, c"SherpaOnnxDecodeKeywordStream")?,
                 result: function(library, c"SherpaOnnxGetKeywordResult")?,
@@ -382,19 +398,25 @@ impl Spotter {
     }
 
     fn feed(&mut self, samples: &[f32]) {
-        unsafe { (self.accept)(self.stream, RATE as i32, samples.as_ptr(), samples.len() as i32) }
+        for stream in self.streams {
+            unsafe { (self.accept)(stream, RATE as i32, samples.as_ptr(), samples.len() as i32) }
+        }
     }
 
     fn heard(&mut self) -> bool {
+        self.streams.iter().fold(false, |found, stream| unsafe { self.heard_on(*stream) } || found)
+    }
+
+    unsafe fn heard_on(&self, stream: Handle) -> bool {
         let mut found = false;
         unsafe {
-            while (self.ready)(self.spotter, self.stream) != 0 {
-                (self.decode)(self.spotter, self.stream);
-                let result = (self.result)(self.spotter, self.stream);
+            while (self.ready)(self.spotter, stream) != 0 {
+                (self.decode)(self.spotter, stream);
+                let result = (self.result)(self.spotter, stream);
                 if !result.is_null() {
                     if !(*result).is_null() && **result != 0 {
                         found = true;
-                        (self.reset)(self.spotter, self.stream);
+                        (self.reset)(self.spotter, stream);
                     }
                     (self.free_result)(result);
                 }
